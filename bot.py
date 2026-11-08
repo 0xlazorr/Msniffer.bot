@@ -51,7 +51,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+from enum import Enum
+
 # State tracking for user inputs (custom buy, withdraw, custom swap, import wallet, etc.)
+class UserInteractionState(str, Enum):
+    """Explicit state machine for interactive Telegram conversational flows."""
+    IDLE = "idle"
+    IMPORT_WALLET = "import_wallet"
+    SET_TARGET_WALLET = "set_target_wallet"
+    SET_COPY_AMOUNT = "set_copy_amount"
+    SET_COPY_SLIPPAGE = "set_copy_slippage"
+    CUSTOM_SOL_TO_USDT = "custom_sol_to_usdt"
+    CUSTOM_USDT_TO_SOL = "custom_usdt_to_sol"
+    WITHDRAW = "withdraw"
+    CUSTOM_BUY = "custom_buy"
+    ALPHA_WITHDRAW = "alpha_withdraw"
+
 USER_STATES: Dict[int, Dict[str, Any]] = {}
 
 # Active admin ID
