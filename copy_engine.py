@@ -6,6 +6,7 @@ import fcntl
 import threading
 import requests
 from collections import deque
+from enum import Enum
 from typing import Optional, Dict, Any, List, Tuple
 from solders.keypair import Keypair
 from solders.pubkey import Pubkey
@@ -21,6 +22,15 @@ from config import (
 )
 from wallet_manager import WalletManager
 from jupiter_swap import JupiterSwapEngine
+
+
+class TradingMode(str, Enum):
+    """Explicit finite state machine for user trading modes."""
+    MANUAL = "MANUAL"
+    COPY = "COPY"
+
+
+VALID_TRADING_MODES = {m.value for m in TradingMode}
 
 
 class SettingsManager:
@@ -42,6 +52,7 @@ class SettingsManager:
             backup_corrupt = SETTINGS_PATH.with_suffix(f".corrupt_{int(time.time())}.bak")
             try:
                 shutil.copy2(SETTINGS_PATH, backup_corrupt)
+                os.chmod(backup_corrupt, 0o600)
                 print(f"CRITICAL: Settings decrypt error: {e}. Preserved backup at {backup_corrupt}")
             except Exception:
                 pass
@@ -57,24 +68,13 @@ class SettingsManager:
             # Preserve previous backup before overwriting
             if SETTINGS_PATH.exists():
                 try:
-                    shutil.copy2(SETTINGS_PATH, SETTINGS_PATH.with_suffix(".bak"))
+                    bak_path = SETTINGS_PATH.with_suffix(".bak")
+                    shutil.copy2(SETTINGS_PATH, bak_path)
+                    os.chmod(bak_path, 0o600)
                 except Exception:
                     pass
 
-            # Write atomically with tempfile
-            temp_path = SETTINGS_PATH.with_suffix(".tmp")
-            with open(temp_path, "wb") as f:
-                try:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                    f.write(enc)
-                    f.flush()
-                    os.fsync(f.fileno())
-                finally:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-
-            temp_path.chmod(0o600)
-            os.replace(temp_path, SETTINGS_PATH)
-            SETTINGS_PATH.chmod(0o600)
+            WalletManager._write_secure_atomic(SETTINGS_PATH, enc)
 
     @classmethod
     def get_user_settings(cls, user_id: int) -> dict:
@@ -108,14 +108,38 @@ class SettingsManager:
     @classmethod
     def update_user_settings(cls, user_id: int, updates: dict):
         uid = str(user_id)
-        all_data = cls._load_all()
-        current = cls.get_user_settings(user_id)
-        current.update(updates)
-        # Limit processed_sigs to last 50 to prevent file bloat
-        if len(current.get("processed_sigs", [])) > 50:
-            current["processed_sigs"] = current["processed_sigs"][-50:]
-        all_data[uid] = current
-        cls._save_all(all_data)
+        with cls._lock:
+            all_data = cls._load_all()
+            current = cls._default_settings()
+            current.update(all_data.get(uid, {}))
+            if "mode" in updates:
+                mode_val = updates["mode"].value if isinstance(updates["mode"], TradingMode) else str(updates["mode"]).upper()
+                if mode_val not in VALID_TRADING_MODES:
+                    raise ValueError(f"Invalid trading mode: {updates['mode']!r}")
+                updates = {**updates, "mode": mode_val}
+            current.update(updates)
+            # Limit processed_sigs to last 50 to prevent file bloat
+            if len(current.get("processed_sigs", [])) > 50:
+                current["processed_sigs"] = current["processed_sigs"][-50:]
+            all_data[uid] = current
+            cls._save_all(all_data)
+
+    @staticmethod
+    def _default_settings() -> dict:
+        return {
+            "mode": TradingMode.MANUAL.value,
+            "target_wallet": "",
+            "copy_buy_amount_sol": 0.1,
+            "copy_sells": True,
+            "slippage_bps": DEFAULT_SLIPPAGE_BPS,
+            "ai_strategy": "BALANCED",
+            "ai_trade_amount_sol": 0.1,
+            "ai_take_profit_pct": 30.0,
+            "ai_stop_loss_pct": 15.0,
+            "entry_prices": {},
+            "last_seen_sig": "",
+            "processed_sigs": [],
+        }
 
     @classmethod
     def get_active_copy_traders(cls) -> List[Tuple[int, dict]]:
@@ -224,11 +248,11 @@ class CopyTradingEngine:
                     {"limit": 4},
                 ],
             }
-            res = requests.post(RPC_ENDPOINT, json=payload, timeout=8)
-            if res.status_code != 200:
+            res_data = WalletManager._post_rpc(payload, timeout=8.0)
+            if not res_data or "result" not in res_data:
                 return []
 
-            sigs = [s["signature"] for s in res.json().get("result", [])]
+            sigs = [s["signature"] for s in (res_data.get("result") or []) if isinstance(s, dict) and s.get("signature")]
             for sig in reversed(sigs):  # Process chronologically
                 if sig == last_seen_sig:
                     continue
@@ -255,9 +279,9 @@ class CopyTradingEngine:
                         {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0},
                     ],
                 }
-                tx_res = requests.post(RPC_ENDPOINT, json=tx_payload, timeout=8)
-                if tx_res.status_code == 200:
-                    tx_data = tx_res.json().get("result")
+                tx_json = WalletManager._post_rpc(tx_payload, timeout=8.0)
+                if tx_json and "result" in tx_json:
+                    tx_data = tx_json.get("result")
                     if tx_data:
                         swap_info = cls.parse_target_swap(target_wallet, tx_data)
                         if swap_info:

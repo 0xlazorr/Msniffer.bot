@@ -1,3 +1,4 @@
+import copy
 import re
 import time
 import threading
@@ -28,9 +29,16 @@ def format_currency(val: Optional[float], is_usd: bool = True) -> str:
 
 
 class MarketSniffer:
+    _MAX_CACHE_ENTRIES: int = 1000
     _market_cache: Dict[str, Tuple[Optional[Dict[str, Any]], float]] = {}
     _audit_cache: Dict[str, Tuple[Dict[str, Any], float]] = {}
     _cache_lock: threading.RLock = threading.RLock()
+
+    @classmethod
+    def _cache_put(cls, cache: dict, key: str, value: Any, now: float) -> None:
+        if key not in cache and len(cache) >= cls._MAX_CACHE_ENTRIES:
+            cache.pop(next(iter(cache)), None)
+        cache[key] = (value, now)
     @staticmethod
     def is_valid_solana_address(address: str) -> bool:
         """Validates if a string is a valid Solana Base58 public key"""
@@ -74,11 +82,13 @@ class MarketSniffer:
         if not mint:
             return None
         mint_clean = mint.strip()
+        if not cls.is_valid_solana_address(mint_clean):
+            return None
         now = time.time()
         with cls._cache_lock:
             cached = cls._market_cache.get(mint_clean)
             if cached and (now - cached[1]) < 15.0:
-                return cached[0]
+                return copy.deepcopy(cached[0]) if cached[0] is not None else None
 
         try:
             url = DEXSCREENER_URL.format(mint_clean)
@@ -151,14 +161,14 @@ class MarketSniffer:
                 "dex": best_pair.get("dexId", "Raydium"),
             }
             with cls._cache_lock:
-                cls._market_cache[mint_clean] = (res_data, now)
-            return res_data
+                cls._cache_put(cls._market_cache, mint_clean, res_data, now)
+            return copy.deepcopy(res_data)
         except Exception as e:
             print(f"Error fetching DexScreener market data: {e}")
             with cls._cache_lock:
                 cached = cls._market_cache.get(mint_clean)
                 if cached:
-                    return cached[0]
+                    return copy.deepcopy(cached[0]) if cached[0] is not None else None
             return None
 
     @classmethod
@@ -195,12 +205,23 @@ class MarketSniffer:
         Audits token security via RugCheck API (with 30s memory cache).
         Verifies freeze authority, mint authority, top holders, and risk factors.
         """
-        mint_clean = mint.strip()
+        mint_clean = (mint or "").strip()
+        if not cls.is_valid_solana_address(mint_clean):
+            return {
+                "mint_authority": "Unknown",
+                "freeze_authority": "Unknown",
+                "top10_pct": 0.0,
+                "lp_locked_pct": 0.0,
+                "score": 0,
+                "risk_level": "⚠️ INVALID ADDRESS",
+                "risk_tag": "DANGER",
+                "warnings": ["🚨 Invalid Solana mint address."],
+            }
         now = time.time()
         with cls._cache_lock:
             cached = cls._audit_cache.get(mint_clean)
             if cached and (now - cached[1]) < 30.0:
-                return cached[0]
+                return copy.deepcopy(cached[0])
 
         audit = {
             "mint_authority": "Unknown",
@@ -284,8 +305,8 @@ class MarketSniffer:
             audit["warnings"].append("⚠️ Could not reach security auditor. Verify CA manually before trading.")
 
         with cls._cache_lock:
-            cls._audit_cache[mint_clean] = (audit, now)
-        return audit
+            cls._cache_put(cls._audit_cache, mint_clean, audit, now)
+        return copy.deepcopy(audit)
 
     @classmethod
     def sniff(cls, mint: str) -> Dict[str, Any]:

@@ -117,8 +117,9 @@ class JupiterSwapEngine:
                     },
                 ],
             }
-            res = requests.post(RPC_ENDPOINT, json=payload, timeout=15)
-            data = res.json()
+            data = WalletManager._post_rpc(payload, timeout=15.0)
+            if not data:
+                return False, "RPC unavailable or timed out"
 
             if "result" in data:
                 sig = data["result"]
