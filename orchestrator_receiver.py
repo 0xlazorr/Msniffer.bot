@@ -503,7 +503,7 @@ def format_signal_result(
         if signal.action == "BUY":
             out_amount_str = ""
             if quote and quote.get("outAmount"):
-                out_amount_str = f"\n📦 <b>Tokens Received:</b> <code>{quote.get('outAmount')}</code> (raw)"
+                out_amount_str = f"\n📦 <b>Tokens Received:</b> <code>{html.escape(str(quote.get('outAmount')))}</code> (raw)"
 
             msg = (
                 "🎉 <b>AI ORCHESTRATOR TRADE EXECUTED!</b>\n\n"
@@ -576,7 +576,7 @@ async def orchestrator_command_handler(update: Update, context: ContextTypes.DEF
     # Authorization Check
     is_auth, auth_reason = SecurityValidator.is_authorized(user_id, chat_id, payload_secret=secret)
     if not is_auth:
-        logger.warning(f"Unauthorized orchestrator signal attempt by user={user_id} in chat={chat_id}: {text}")
+        logger.warning(f"Unauthorized orchestrator signal attempt by user={user_id} in chat={chat_id}: {auth_reason}")
         await update.message.reply_text(
             f"⛔ <b>Access Denied:</b> {html.escape(auth_reason)}",
             parse_mode=ParseMode.HTML,
@@ -725,7 +725,7 @@ class OrchestratorHttpServer:
         elif not is_local:
             return web.json_response({"error": "Unauthorized: Remote access prohibited without ORCHESTRATOR_SECRET configured."}, status=403)
 
-        signal, parse_err = SignalParser.parse(json.dumps(body), sender_desc=f"HTTP Webhook ({client_ip})")
+        signal, parse_err = SignalParser._parse_json(body, sender_desc=f"HTTP Webhook ({client_ip})")
         if not signal:
             return web.json_response({"error": f"Invalid signal parameters: {parse_err}"}, status=422)
 
@@ -777,6 +777,21 @@ class OrchestratorHttpServer:
 
     async def handle_health_get(self, request: web.Request) -> web.Response:
         """Endpoint: GET /health or GET /status"""
+        orch_secret = getattr(config, "ORCHESTRATOR_SECRET", "")
+        header_secret = request.headers.get("X-Orchestrator-Secret", "").strip()
+        client_ip = request.remote or "unknown"
+        is_local = client_ip in ("127.0.0.1", "::1", "localhost")
+
+        is_privileged = (
+            (bool(orch_secret) and bool(header_secret) and secrets.compare_digest(header_secret, orch_secret))
+            or (not orch_secret and is_local)
+        )
+        if not is_privileged:
+            return web.json_response({
+                "status": "online",
+                "bot": "MarketSniffer",
+            })
+
         admin_id = getattr(config, "ADMIN_USER_ID", 0)
         exec_id = getattr(config, "ORCHESTRATOR_EXECUTION_USER_ID", 0)
         exec_user = exec_id or admin_id
@@ -789,7 +804,6 @@ class OrchestratorHttpServer:
             sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey) if pubkey else 0.0
             self._cached_bal = sol_bal
 
-        orch_secret = getattr(config, "ORCHESTRATOR_SECRET", "")
         orch_chat_id = getattr(config, "ORCHESTRATOR_CHAT_ID", 0)
         orch_user_ids = getattr(config, "ORCHESTRATOR_USER_IDS", set())
 
@@ -808,7 +822,7 @@ class OrchestratorHttpServer:
         host = getattr(config, "ORCHESTRATOR_HTTP_HOST", "127.0.0.1")
         port = getattr(config, "ORCHESTRATOR_HTTP_PORT", 8088)
 
-        app = web.Application()
+        app = web.Application(client_max_size=64 * 1024)
         app.router.add_post("/trade", self.handle_trade_post)
         app.router.add_post("/signal", self.handle_trade_post)
         app.router.add_get("/health", self.handle_health_get)

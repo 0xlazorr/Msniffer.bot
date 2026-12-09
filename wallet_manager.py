@@ -35,9 +35,34 @@ class KeystoreCorruptedError(Exception):
 class WalletManager:
     _cipher: Optional[Fernet] = None
     _lock: threading.RLock = threading.RLock()
+    _MAX_CACHE_ENTRIES: int = 1000
     _balance_cache: Dict[str, Tuple[float, float]] = {}
     _token_balance_cache: Dict[str, Tuple[Tuple[float, int], float]] = {}
     _positions_cache: Dict[str, Tuple[List[Dict[str, Any]], float]] = {}
+
+    @classmethod
+    def _cache_put(cls, cache: dict, key: str, value: Any, now: float) -> None:
+        """Bounded cache insertion with FIFO eviction to prevent unbounded memory growth."""
+        if key not in cache and len(cache) >= cls._MAX_CACHE_ENTRIES:
+            cache.pop(next(iter(cache)), None)
+        cache[key] = (value, now)
+
+    @staticmethod
+    def _write_secure_atomic(target_path, data: bytes) -> None:
+        """Atomically writes sensitive bytes with 0600 permissions from creation."""
+        temp_path = target_path.with_suffix(".tmp")
+        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, target_path)
+        os.chmod(target_path, 0o600)
 
     @classmethod
     def _post_rpc(cls, payload: dict, timeout: float = 6.0) -> Optional[dict]:
@@ -72,8 +97,7 @@ class WalletManager:
             if cls._cipher is None:
                 if not MASTER_KEY_PATH.exists():
                     key = Fernet.generate_key()
-                    MASTER_KEY_PATH.write_bytes(key)
-                    MASTER_KEY_PATH.chmod(0o600)
+                    cls._write_secure_atomic(MASTER_KEY_PATH, key)
                 else:
                     key = MASTER_KEY_PATH.read_bytes()
                 cls._cipher = Fernet(key)
@@ -95,6 +119,7 @@ class WalletManager:
             backup_corrupt = KEYSTORE_PATH.with_suffix(f".corrupt_{int(time.time())}.bak")
             try:
                 shutil.copy2(KEYSTORE_PATH, backup_corrupt)
+                os.chmod(backup_corrupt, 0o600)
                 print(f"CRITICAL: Keystore decrypt error: {e}. Preserved backup at {backup_corrupt}")
             except Exception:
                 pass
@@ -113,24 +138,13 @@ class WalletManager:
             # Always maintain a previous backup before overwriting
             if KEYSTORE_PATH.exists():
                 try:
-                    shutil.copy2(KEYSTORE_PATH, KEYSTORE_PATH.with_suffix(".bak"))
+                    bak_path = KEYSTORE_PATH.with_suffix(".bak")
+                    shutil.copy2(KEYSTORE_PATH, bak_path)
+                    os.chmod(bak_path, 0o600)
                 except Exception:
                     pass
 
-            # Write atomically using tempfile and os.replace
-            temp_path = KEYSTORE_PATH.with_suffix(".tmp")
-            with open(temp_path, "wb") as f:
-                try:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                    f.write(enc_data)
-                    f.flush()
-                    os.fsync(f.fileno())
-                finally:
-                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-
-            temp_path.chmod(0o600)
-            os.replace(temp_path, KEYSTORE_PATH)
-            KEYSTORE_PATH.chmod(0o600)
+            cls._write_secure_atomic(KEYSTORE_PATH, enc_data)
 
     # ----------------------------------------------------
     # ALPHA WALLET (Exclusive Admin / Fee Collector Wallet)
@@ -154,8 +168,12 @@ class WalletManager:
                     f"Alpha wallet exists but could not be decrypted. Aborting to protect collected fees: {e}"
                 )
 
-        # Generate fresh permanent Alpha Wallet
+        # Generate fresh permanent Alpha Wallet (double-checked under lock)
         with cls._lock:
+            if ALPHA_WALLET_PATH.exists():
+                enc = ALPHA_WALLET_PATH.read_bytes()
+                dec = cipher.decrypt(enc)
+                return json.loads(dec.decode("utf-8"))
             kp = Keypair()
             pubkey_str = str(kp.pubkey())
             priv_b58 = base58.b58encode(bytes(kp)).decode("utf-8")
@@ -164,11 +182,7 @@ class WalletManager:
                 "private_key_b58": priv_b58,
             }
             enc = cipher.encrypt(json.dumps(data).encode("utf-8"))
-            temp_alpha = ALPHA_WALLET_PATH.with_suffix(".tmp")
-            temp_alpha.write_bytes(enc)
-            temp_alpha.chmod(0o600)
-            os.replace(temp_alpha, ALPHA_WALLET_PATH)
-            ALPHA_WALLET_PATH.chmod(0o600)
+            cls._write_secure_atomic(ALPHA_WALLET_PATH, enc)
             return data
 
     @classmethod
@@ -194,22 +208,23 @@ class WalletManager:
         Retrieves existing wallet for user, or creates a fresh Ed25519 Keypair.
         Returns (public_key, is_new).
         """
-        keystore = cls._load_keystore()
-        uid = str(user_id)
+        with cls._lock:
+            keystore = cls._load_keystore()
+            uid = str(user_id)
 
-        if uid in keystore:
-            return keystore[uid]["public_key"], False
+            if uid in keystore:
+                return keystore[uid]["public_key"], False
 
-        kp = Keypair()
-        pubkey_str = str(kp.pubkey())
-        priv_b58 = base58.b58encode(bytes(kp)).decode("utf-8")
+            kp = Keypair()
+            pubkey_str = str(kp.pubkey())
+            priv_b58 = base58.b58encode(bytes(kp)).decode("utf-8")
 
-        keystore[uid] = {
-            "public_key": pubkey_str,
-            "private_key_b58": priv_b58,
-        }
-        cls._save_keystore(keystore)
-        return pubkey_str, True
+            keystore[uid] = {
+                "public_key": pubkey_str,
+                "private_key_b58": priv_b58,
+            }
+            cls._save_keystore(keystore)
+            return pubkey_str, True
 
     @classmethod
     def import_wallet(cls, user_id: int, private_key_str: str) -> Tuple[bool, str, str]:
@@ -242,21 +257,22 @@ class WalletManager:
             pubkey_str = str(kp.pubkey())
             priv_b58 = base58.b58encode(bytes(kp)).decode("utf-8")
 
-            keystore = cls._load_keystore()
-            uid = str(user_id)
-            # Backup previous key in history if user was replacing
-            if uid in keystore:
-                hist_key = f"{uid}_history"
-                hist = keystore.get(hist_key, [])
-                hist.append(keystore[uid])
-                keystore[hist_key] = hist[-5:]  # Keep last 5 historical keys
+            with cls._lock:
+                keystore = cls._load_keystore()
+                uid = str(user_id)
+                # Backup previous key in history if user was replacing
+                if uid in keystore:
+                    hist_key = f"{uid}_history"
+                    hist = keystore.get(hist_key, [])
+                    hist.append(keystore[uid])
+                    keystore[hist_key] = hist[-5:]  # Keep last 5 historical keys
 
-            keystore[uid] = {
-                "public_key": pubkey_str,
-                "private_key_b58": priv_b58,
-                "is_imported": True,
-            }
-            cls._save_keystore(keystore)
+                keystore[uid] = {
+                    "public_key": pubkey_str,
+                    "private_key_b58": priv_b58,
+                    "is_imported": True,
+                }
+                cls._save_keystore(keystore)
             return True, pubkey_str, "Wallet imported and secured successfully!"
 
         except Exception as e:
@@ -291,26 +307,27 @@ class WalletManager:
     @classmethod
     def reset_wallet(cls, user_id: int) -> str:
         """Generates a brand new wallet for user and preserves the old one in history"""
-        keystore = cls._load_keystore()
-        uid = str(user_id)
+        with cls._lock:
+            keystore = cls._load_keystore()
+            uid = str(user_id)
 
-        # Preserve existing wallet in history so funds are never permanently lost
-        if uid in keystore:
-            hist_key = f"{uid}_history"
-            hist = keystore.get(hist_key, [])
-            hist.append(keystore[uid])
-            keystore[hist_key] = hist[-5:]
+            # Preserve existing wallet in history so funds are never permanently lost
+            if uid in keystore:
+                hist_key = f"{uid}_history"
+                hist = keystore.get(hist_key, [])
+                hist.append(keystore[uid])
+                keystore[hist_key] = hist[-5:]
 
-        kp = Keypair()
-        pubkey_str = str(kp.pubkey())
-        priv_b58 = base58.b58encode(bytes(kp)).decode("utf-8")
+            kp = Keypair()
+            pubkey_str = str(kp.pubkey())
+            priv_b58 = base58.b58encode(bytes(kp)).decode("utf-8")
 
-        keystore[uid] = {
-            "public_key": pubkey_str,
-            "private_key_b58": priv_b58,
-        }
-        cls._save_keystore(keystore)
-        return pubkey_str
+            keystore[uid] = {
+                "public_key": pubkey_str,
+                "private_key_b58": priv_b58,
+            }
+            cls._save_keystore(keystore)
+            return pubkey_str
 
     # ----------------------------------------------------
     # BALANCES & TRANSFERS
@@ -341,7 +358,7 @@ class WalletManager:
                 lamports = data.get("result", {}).get("value", 0)
                 bal = lamports / 1_000_000_000.0
                 with cls._lock:
-                    cls._balance_cache[cache_key] = (bal, now)
+                    cls._cache_put(cls._balance_cache, cache_key, bal, now)
                 return bal
             elif data and "error" in data:
                 print(f"RPC getBalance error for {public_key}: {data['error']}")
@@ -369,7 +386,7 @@ class WalletManager:
 
         ui_amount, _ = cls.get_token_balance(public_key, USDT_MINT)
         with cls._lock:
-            cls._balance_cache[cache_key] = (ui_amount, now)
+            cls._cache_put(cls._balance_cache, cache_key, ui_amount, now)
         return ui_amount
 
     @classmethod
@@ -412,7 +429,7 @@ class WalletManager:
                     total_raw += int(info.get("amount") or 0)
                 res_tuple = (total_ui, total_raw)
                 with cls._lock:
-                    cls._token_balance_cache[cache_key] = (res_tuple, now)
+                    cls._cache_put(cls._token_balance_cache, cache_key, res_tuple, now)
                 return res_tuple
         except Exception as e:
             print(f"Error fetching token balance: {e}")
@@ -483,7 +500,7 @@ class WalletManager:
 
         res_list = list(positions.values())
         with cls._lock:
-            cls._positions_cache[cache_key] = (res_list, now)
+            cls._cache_put(cls._positions_cache, cache_key, res_list, now)
         return res_list
 
     @classmethod

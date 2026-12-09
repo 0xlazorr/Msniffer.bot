@@ -61,13 +61,55 @@ class UserInteractionState(str, Enum):
     SET_TARGET_WALLET = "set_target_wallet"
     SET_COPY_AMOUNT = "set_copy_amount"
     SET_COPY_SLIPPAGE = "set_copy_slippage"
+    SET_AI_AMOUNT = "set_ai_amount"
+    SET_AI_TPSL = "set_ai_tpsl"
     CUSTOM_SOL_TO_USDT = "custom_sol_to_usdt"
     CUSTOM_USDT_TO_SOL = "custom_usdt_to_sol"
     WITHDRAW = "withdraw"
     CUSTOM_BUY = "custom_buy"
     ALPHA_WITHDRAW = "alpha_withdraw"
 
-USER_STATES: Dict[int, Dict[str, Any]] = {}
+
+class UserStateMachine:
+    """Explicit, bounded, TTL-enforced FSM for per-user interactive prompts."""
+
+    def __init__(self, ttl_seconds: float = 300.0, max_entries: int = 5000):
+        self._ttl = ttl_seconds
+        self._max_entries = max_entries
+        self._states: Dict[int, Dict[str, Any]] = {}
+
+    def _prune(self, now: float) -> None:
+        expired = [uid for uid, st in self._states.items() if (now - st.get("_ts", 0.0)) > self._ttl]
+        for uid in expired:
+            self._states.pop(uid, None)
+        while len(self._states) >= self._max_entries:
+            self._states.pop(next(iter(self._states)), None)
+
+    def transition(self, user_id: int, state: UserInteractionState, **payload: Any) -> None:
+        if not isinstance(state, UserInteractionState):
+            raise ValueError(f"Invalid UserInteractionState: {state!r}")
+        if state == UserInteractionState.IDLE:
+            self._states.pop(user_id, None)
+            return
+        now = time.time()
+        if len(self._states) >= self._max_entries:
+            self._prune(now)
+        self._states[user_id] = {"type": state, "_ts": now, **payload}
+
+    def get(self, user_id: int) -> Optional[Dict[str, Any]]:
+        st = self._states.get(user_id)
+        if not st:
+            return None
+        if (time.time() - st.get("_ts", 0.0)) > self._ttl:
+            self._states.pop(user_id, None)
+            return None
+        return st
+
+    def clear(self, user_id: int) -> None:
+        self._states.pop(user_id, None)
+
+
+USER_STATE_MACHINE = UserStateMachine()
 
 # Active admin ID
 ACTIVE_ADMIN_ID = ADMIN_USER_ID
@@ -83,6 +125,11 @@ class UserTradeLock:
 
     async def __aenter__(self):
         now = time.time()
+        # Prune stale locks periodically if map grows
+        if len(USER_ACTIVE_TRADES) > 100:
+            stale_uids = [uid for uid, ts in USER_ACTIVE_TRADES.items() if (now - ts) > 45.0]
+            for uid in stale_uids:
+                USER_ACTIVE_TRADES.pop(uid, None)
         # Auto-clear stale locks older than 45 seconds
         if self.user_id in USER_ACTIVE_TRADES:
             if (now - USER_ACTIVE_TRADES[self.user_id]) > 45.0:
@@ -359,8 +406,9 @@ def build_audit_markup(
             InlineKeyboardButton("🔴 Sell 100%", callback_data=f"sell:{mint}:100"),
         ])
 
+    safe_url = pair_url if isinstance(pair_url, str) and pair_url.startswith("https://") else f"https://dexscreener.com/solana/{mint}"
     keyboard.append([
-        InlineKeyboardButton("📈 DexScreener", url=pair_url),
+        InlineKeyboardButton("📈 DexScreener", url=safe_url),
         InlineKeyboardButton("❌ Close", callback_data="close"),
     ])
 
@@ -376,6 +424,25 @@ def format_audit_message(report: dict, sol_balance: float, token_balance: float 
     name_esc = html.escape(str(market.get("name", "Unknown Token")))
     symbol_esc = html.escape(str(market.get("symbol", "TOKEN")))
 
+    freeze_status = sec.get("freeze_authority")
+    if freeze_status == "REVOKED":
+        freeze_str = "🟢 REVOKED (Safe)"
+    elif freeze_status == "ACTIVE":
+        freeze_str = "🚨 ACTIVE (DANGER: Can freeze wallet!)"
+    else:
+        freeze_str = "⚠️ UNKNOWN (Unverified)"
+
+    mint_status = sec.get("mint_authority")
+    if mint_status == "REVOKED":
+        mint_str = "🟢 REVOKED (Safe)"
+    elif mint_status == "ACTIVE":
+        mint_str = "🚨 ACTIVE (DANGER: Infinite mint!)"
+    else:
+        mint_str = "⚠️ UNKNOWN (Unverified)"
+
+    dex_esc = html.escape(str(market.get("dex", "DEX")))
+    risk_esc = html.escape(str(sec.get("risk_level", "UNKNOWN")))
+
     lines = [
         "🐕🔎 <b>MARKET SNIFFER AUDIT</b>\n",
         f"🪙 <b>{name_esc}</b> (<code>${symbol_esc}</code>)",
@@ -383,13 +450,13 @@ def format_audit_message(report: dict, sol_balance: float, token_balance: float 
         "📊 <b>Market Metrics:</b>",
         f"• <b>Price:</b> {format_currency(market.get('price_usd'))} ({market.get('price_native', 0.0):.8f} SOL)",
         f"• <b>Market Cap:</b> {format_currency(market.get('fdv'))}",
-        f"• <b>Liquidity:</b> {format_currency(market.get('liquidity_usd'))} ({market.get('dex', 'DEX')})",
+        f"• <b>Liquidity:</b> {format_currency(market.get('liquidity_usd'))} ({dex_esc})",
         f"• <b>Changes:</b> 5m: <code>{market.get('m5', 0.0):+.1f}%</code> | 1h: <code>{market.get('h1', 0.0):+.1f}%</code> | 24h: <code>{market.get('h24', 0.0):+.1f}%</code>\n",
         "🛡️ <b>Security & Honeypot Sniffer:</b>",
-        f"• <b>Freeze Authority:</b> {'🟢 REVOKED (Safe)' if sec.get('freeze_authority') == 'REVOKED' else '🚨 ACTIVE (DANGER: Can freeze wallet!)'}",
-        f"• <b>Mint Authority:</b> {'🟢 REVOKED (Safe)' if sec.get('mint_authority') == 'REVOKED' else '🚨 ACTIVE (DANGER: Infinite mint!)'}",
+        f"• <b>Freeze Authority:</b> {freeze_str}",
+        f"• <b>Mint Authority:</b> {mint_str}",
         f"• <b>Top 10 Concentration:</b> {sec.get('top10_pct', 0.0):.1f}%",
-        f"• <b>Safety Rating:</b> <b>{sec.get('risk_level', 'UNKNOWN')}</b>",
+        f"• <b>Safety Rating:</b> <b>{risk_esc}</b>",
     ]
 
     warnings = sec.get("warnings") or []
@@ -417,7 +484,7 @@ def format_audit_message(report: dict, sol_balance: float, token_balance: float 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /start command"""
     user_id = update.effective_user.id
-    USER_STATES.pop(user_id, None)
+    USER_STATE_MACHINE.clear(user_id)
     text, markup = await format_main_menu(user_id)
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
@@ -425,7 +492,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def swap_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /swap command"""
     user_id = update.effective_user.id
-    USER_STATES.pop(user_id, None)
+    USER_STATE_MACHINE.clear(user_id)
     text, markup = await format_swap_menu(user_id)
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
@@ -433,7 +500,7 @@ async def swap_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def positions_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /positions command"""
     user_id = update.effective_user.id
-    USER_STATES.pop(user_id, None)
+    USER_STATE_MACHINE.clear(user_id)
     text, markup = await format_positions_menu(user_id)
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
 
@@ -441,7 +508,7 @@ async def positions_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /cancel command"""
     user_id = update.effective_user.id
-    USER_STATES.pop(user_id, None)
+    USER_STATE_MACHINE.clear(user_id)
     text, markup = await format_main_menu(user_id)
     await update.message.reply_text("❌ Action cancelled.\n\n" + text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
@@ -449,7 +516,7 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /help command and displays interactive feature overview"""
     user_id = update.effective_user.id
-    USER_STATES.pop(user_id, None)
+    USER_STATE_MACHINE.clear(user_id)
     help_text = (
         "🐕🔎 <b>Market Sniffer Bot — Quick Guide & Commands</b>\n\n"
         "<b>Available Commands:</b>\n"
@@ -483,7 +550,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def copy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /copy command"""
     user_id = update.effective_user.id
-    USER_STATES.pop(user_id, None)
+    USER_STATE_MACHINE.clear(user_id)
     text, markup = format_copy_menu(user_id)
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
@@ -491,7 +558,7 @@ async def copy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def ai_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /ai command"""
     user_id = update.effective_user.id
-    USER_STATES.pop(user_id, None)
+    USER_STATE_MACHINE.clear(user_id)
     text, markup = await format_ai_menu(user_id)
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
@@ -502,7 +569,7 @@ async def import_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("⚠️ For your security, wallet import can only be done in a direct private 1-on-1 chat with the bot.")
         return
     user_id = update.effective_user.id
-    USER_STATES[user_id] = {"type": "import_wallet", "_ts": time.time()}
+    USER_STATE_MACHINE.transition(user_id, UserInteractionState.IMPORT_WALLET)
     prompt_text = (
         "📥 <b>IMPORT EXISTING WALLET</b>\n\n"
         "Reply with your Phantom or Solflare <b>Base58 Private Key</b> (or JSON byte array):\n\n"
@@ -521,7 +588,7 @@ async def wallet_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user_id = update.effective_user.id
-    USER_STATES.pop(user_id, None)
+    USER_STATE_MACHINE.clear(user_id)
     pubkey, _ = await asyncio.to_thread(WalletManager.get_or_create_wallet, user_id)
     sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
     usdt_bal = await asyncio.to_thread(WalletManager.get_usdt_balance, pubkey)
@@ -586,7 +653,7 @@ async def alpha_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Silently ignore unauthorized users
         return
 
-    USER_STATES.pop(user_id, None)
+    USER_STATE_MACHINE.clear(user_id)
     alpha_data = await asyncio.to_thread(WalletManager.get_or_create_alpha_wallet)
     alpha_pub = alpha_data["public_key"]
     balance = await asyncio.to_thread(WalletManager.get_sol_balance, alpha_pub)
@@ -623,6 +690,8 @@ async def alpha_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ----------------------------------------------------
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Processes incoming text: Solana CAs, cancel commands, pending state inputs, or AI signals"""
+    if not update.effective_user or not update.message or not update.message.text:
+        return
     user_id = update.effective_user.id
     text = update.message.text.strip()
 
@@ -632,7 +701,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # 1. Handle explicit cancel
     if text.lower() in ("/cancel", "cancel", "stop", "exit"):
-        USER_STATES.pop(user_id, None)
+        USER_STATE_MACHINE.clear(user_id)
         text_out, markup_out = await format_main_menu(user_id)
         await update.message.reply_text("❌ Action cancelled.\n\n" + text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
         return
@@ -641,253 +710,258 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     extracted_ca = MarketSniffer.extract_solana_address(text)
 
     # 3. State machine (waiting for user inputs)
-    if user_id in USER_STATES:
-        state = USER_STATES[user_id]
-        # Prune state if older than 5 minutes (300 seconds)
-        if time.time() - state.get("_ts", time.time()) > 300.0:
-            USER_STATES.pop(user_id, None)
+    state = USER_STATE_MACHINE.get(user_id)
+    if state:
+        state_type = state.get("type")
+
+        # If user was in a numeric prompt but pasted a new CA, discard prompt and sniff CA
+        if extracted_ca and state_type in (
+            UserInteractionState.CUSTOM_BUY,
+            UserInteractionState.CUSTOM_SOL_TO_USDT,
+            UserInteractionState.CUSTOM_USDT_TO_SOL,
+        ):
+            USER_STATE_MACHINE.clear(user_id)
             state = None
+        elif state_type == UserInteractionState.CUSTOM_BUY:
+            mint = state["mint"]
+            USER_STATE_MACHINE.clear(user_id)
+            amount = parse_positive_float(text, max_val=500.0)
+            if amount is None:
+                await update.message.reply_text("❌ Please enter a valid SOL amount (e.g. 0.35). Type /cancel to abort.")
+                return
+            await execute_buy_action(update, context, user_id, mint, amount)
+            return
 
-        if state:
-            state_type = state.get("type")
-
-            # If user was in a numeric prompt but pasted a new CA, discard prompt and sniff CA
-            if extracted_ca and state_type in ("custom_buy", "custom_sol_to_usdt", "custom_usdt_to_sol"):
-                USER_STATES.pop(user_id, None)
-                state = None
-            elif state_type == "custom_buy":
-                mint = state["mint"]
-                del USER_STATES[user_id]
-                amount = parse_positive_float(text, max_val=500.0)
-                if amount is None:
-                    await update.message.reply_text("❌ Please enter a valid SOL amount (e.g. 0.35). Type /cancel to abort.")
-                    return
-                await execute_buy_action(update, context, user_id, mint, amount)
+        # Withdraw
+        elif state_type == UserInteractionState.WITHDRAW:
+            USER_STATE_MACHINE.clear(user_id)
+            parts = text.split()
+            if len(parts) < 1:
+                await update.message.reply_text("Usage: <code>&lt;destination_address&gt; [amount_or_all]</code>", parse_mode=ParseMode.HTML)
                 return
 
-            # Withdraw
-            elif state_type == "withdraw":
-                del USER_STATES[user_id]
-                parts = text.split()
-                if len(parts) < 1:
-                    await update.message.reply_text("Usage: <code>&lt;destination_address&gt; [amount_or_all]</code>", parse_mode=ParseMode.HTML)
-                    return
+            dest_addr = parts[0].strip()
+            if not MarketSniffer.is_valid_solana_address(dest_addr):
+                await update.message.reply_text("❌ Invalid destination Solana address.")
+                return
 
-                dest_addr = parts[0].strip()
-                if not MarketSniffer.is_valid_solana_address(dest_addr):
-                    await update.message.reply_text("❌ Invalid destination Solana address.")
-                    return
+            pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
+            balance = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
+            if balance <= FEE_RESERVE_SOL:
+                await update.message.reply_text(f"❌ Insufficient balance to cover gas fee reserve ({balance:.4f} SOL).")
+                return
 
-                pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
-                balance = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
-                if balance <= FEE_RESERVE_SOL:
-                    await update.message.reply_text(f"❌ Insufficient balance to cover gas fee reserve ({balance:.4f} SOL).")
+            if len(parts) >= 2 and parts[1].lower() != "all":
+                withdraw_amount = parse_positive_float(parts[1], max_val=balance)
+                if withdraw_amount is None:
+                    await update.message.reply_text("❌ Invalid withdrawal amount.")
                     return
+            else:
+                withdraw_amount = balance - FEE_RESERVE_SOL
 
-                if len(parts) >= 2 and parts[1].lower() != "all":
-                    withdraw_amount = parse_positive_float(parts[1], max_val=balance)
-                    if withdraw_amount is None:
-                        await update.message.reply_text("❌ Invalid withdrawal amount.")
-                        return
+            if withdraw_amount <= 0 or withdraw_amount > (balance - FEE_RESERVE_SOL):
+                await update.message.reply_text(f"❌ Max withdrawable amount is {balance - FEE_RESERVE_SOL:.4f} SOL.")
+                return
+
+            kp = WalletManager.get_keypair(user_id)
+            if not kp:
+                await update.message.reply_text("❌ Error loading wallet keys. Please check /wallet.")
+                return
+
+            status_msg = await update.message.reply_text(f"⏳ <i>Withdrawing {withdraw_amount:.4f} SOL to {dest_addr[:6]}...{dest_addr[-4:]}...</i>", parse_mode=ParseMode.HTML)
+            success, sig_or_err = await asyncio.to_thread(WalletManager.transfer_sol, kp, dest_addr, withdraw_amount)
+
+            if success:
+                await status_msg.edit_text(
+                    f"✅ <b>Withdrawal Successful!</b>\n\n"
+                    f"💸 Sent <code>{withdraw_amount:.4f} SOL</code>\n"
+                    f"📬 To: <code>{dest_addr}</code>\n\n"
+                    f"🔗 <a href='https://solscan.io/tx/{sig_or_err}'>View on Solscan</a>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            else:
+                await status_msg.edit_text(f"❌ Withdrawal failed: {html.escape(sig_or_err)}")
+            return
+
+        # Alpha Wallet Withdraw
+        elif state_type == UserInteractionState.ALPHA_WITHDRAW:
+            USER_STATE_MACHINE.clear(user_id)
+            if user_id != ACTIVE_ADMIN_ID:
+                return
+
+            parts = text.split()
+            if not parts:
+                await update.message.reply_text("❌ Invalid Solana address.")
+                return
+            dest_addr = parts[0].strip()
+            if not MarketSniffer.is_valid_solana_address(dest_addr):
+                await update.message.reply_text("❌ Invalid Solana address.")
+                return
+
+            alpha_data = await asyncio.to_thread(WalletManager.get_or_create_alpha_wallet)
+            balance = await asyncio.to_thread(WalletManager.get_sol_balance, alpha_data["public_key"])
+            max_sendable = max(0.0, balance - FEE_RESERVE_SOL)
+            if max_sendable <= 0.0001:
+                await update.message.reply_text(f"❌ Insufficient Alpha balance ({balance:.4f} SOL). Need reserve for gas.")
+                return
+
+            withdraw_amount = max_sendable
+            if len(parts) >= 2 and parts[1].lower() != "all":
+                amt_parsed = parse_positive_float(parts[1], max_val=max_sendable)
+                if amt_parsed is not None and amt_parsed <= max_sendable:
+                    withdraw_amount = amt_parsed
                 else:
-                    withdraw_amount = balance - FEE_RESERVE_SOL
-
-                if withdraw_amount <= 0 or withdraw_amount > (balance - FEE_RESERVE_SOL):
-                    await update.message.reply_text(f"❌ Max withdrawable amount is {balance - FEE_RESERVE_SOL:.4f} SOL.")
+                    await update.message.reply_text(f"❌ Requested amount exceeds maximum sendable ({max_sendable:.4f} SOL).")
                     return
 
-                status_msg = await update.message.reply_text(f"⏳ <i>Withdrawing {withdraw_amount:.4f} SOL to {dest_addr[:6]}...{dest_addr[-4:]}...</i>", parse_mode=ParseMode.HTML)
-                kp = WalletManager.get_keypair(user_id)
-                success, sig_or_err = await asyncio.to_thread(WalletManager.transfer_sol, kp, dest_addr, withdraw_amount)
+            kp = WalletManager.get_alpha_keypair()
+            status_msg = await update.message.reply_text(f"⏳ <i>Sending {withdraw_amount:.4f} SOL from Alpha wallet...</i>", parse_mode=ParseMode.HTML)
+            success, sig_or_err = await asyncio.to_thread(WalletManager.transfer_sol, kp, dest_addr, withdraw_amount)
+            if success:
+                await status_msg.edit_text(
+                    f"👑 <b>Alpha Funds Withdrawn!</b>\n\n"
+                    f"💸 Sent <code>{withdraw_amount:.4f} SOL</code>\n"
+                    f"📬 To: <code>{dest_addr}</code>\n\n"
+                    f"🔗 <a href='https://solscan.io/tx/{sig_or_err}'>View on Solscan</a>",
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
+            else:
+                await status_msg.edit_text(f"❌ Alpha withdrawal failed: {html.escape(sig_or_err)}")
+            return
 
-                if success:
-                    await status_msg.edit_text(
-                        f"✅ <b>Withdrawal Successful!</b>\n\n"
-                        f"💸 Sent <code>{withdraw_amount:.4f} SOL</code>\n"
-                        f"📬 To: <code>{dest_addr}</code>\n\n"
-                        f"🔗 <a href='https://solscan.io/tx/{sig_or_err}'>View on Solscan</a>",
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
+        # Custom SOL to USDT
+        elif state_type == UserInteractionState.CUSTOM_SOL_TO_USDT:
+            USER_STATE_MACHINE.clear(user_id)
+            amt = parse_positive_float(text, max_val=500.0)
+            if amt is None:
+                await update.message.reply_text("❌ Please enter a valid positive SOL amount.")
+                return
+            await execute_sol_to_usdt_action(update, context, user_id, amt)
+            return
+
+        # Custom USDT to SOL
+        elif state_type == UserInteractionState.CUSTOM_USDT_TO_SOL:
+            USER_STATE_MACHINE.clear(user_id)
+            amt = parse_positive_float(text, max_val=50000.0)
+            if amt is None:
+                await update.message.reply_text("❌ Please enter a valid positive USDT amount.")
+                return
+            await execute_usdt_to_sol_action(update, context, user_id, amt)
+            return
+
+        # Import Existing Wallet
+        elif state_type == UserInteractionState.IMPORT_WALLET:
+            USER_STATE_MACHINE.clear(user_id)
+            delete_failed = False
+            try:
+                # Security: Delete raw private key message from chat immediately
+                await update.message.delete()
+            except Exception:
+                delete_failed = True
+
+            success, pubkey_imported, msg = WalletManager.import_wallet(user_id, text)
+            if success:
+                sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey_imported)
+                usdt_bal = await asyncio.to_thread(WalletManager.get_usdt_balance, pubkey_imported)
+                warning_notice = ""
+                if delete_failed:
+                    warning_notice = "\n\n⚠️ <b>SECURITY ALERT:</b> <i>Could not automatically delete your message containing the private key. Please manually delete it from this chat immediately for security!</i>"
                 else:
-                    await status_msg.edit_text(f"❌ Withdrawal failed: {html.escape(sig_or_err)}")
+                    warning_notice = "\n\n🔒 <i>Your message containing the key was deleted automatically from this chat.</i>"
+                succ_text = (
+                    "🎉 <b>WALLET IMPORTED SUCCESSFULLY!</b>\n\n"
+                    "📬 <b>Connected Address:</b>\n"
+                    f"<code>{pubkey_imported}</code> <i>(tap to copy)</i>\n\n"
+                    f"💰 <b>Balance:</b> <code>{sol_bal:.4f} SOL</code> | <code>{usdt_bal:.2f} USDT</code>\n\n"
+                    f"🔒 <i>Your private key is secured with AES-256 encryption.</i>{warning_notice}"
+                )
+                _, markup = await format_main_menu(user_id)
+                await update.effective_chat.send_message(succ_text, parse_mode=ParseMode.HTML, reply_markup=markup)
+            else:
+                warning_notice = ""
+                if delete_failed:
+                    warning_notice = "\n\n⚠️ <b>SECURITY ALERT:</b> <i>Please manually delete your message containing the private key immediately!</i>"
+                await update.effective_chat.send_message(f"❌ <b>Import Failed:</b> {html.escape(msg)}{warning_notice}\n\nTry again via /import or type /cancel to abort.", parse_mode=ParseMode.HTML)
+            return
+
+        # Set Target Wallet for Copy Trading
+        elif state_type == UserInteractionState.SET_TARGET_WALLET:
+            USER_STATE_MACHINE.clear(user_id)
+            target_addr = MarketSniffer.extract_solana_address(text) or text.strip()
+            if not MarketSniffer.is_valid_solana_address(target_addr):
+                await update.message.reply_text("❌ Invalid Solana wallet address. Please provide a valid Base58 address.")
                 return
 
-            # Alpha Wallet Withdraw
-            elif state_type == "alpha_withdraw":
-                del USER_STATES[user_id]
-                if user_id != ACTIVE_ADMIN_ID:
-                    return
+            SettingsManager.update_user_settings(user_id, {"target_wallet": target_addr, "last_seen_sig": ""})
+            await update.message.reply_text(f"✅ <b>Target Wallet Set!</b>\n<code>{target_addr}</code>\n\nReturning to Copy Trading menu...", parse_mode=ParseMode.HTML)
+            text_out, markup_out = format_copy_menu(user_id)
+            await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
+            return
 
-                parts = text.split()
-                dest_addr = parts[0].strip()
-                if not MarketSniffer.is_valid_solana_address(dest_addr):
-                    await update.message.reply_text("❌ Invalid Solana address.")
-                    return
-
-                alpha_data = await asyncio.to_thread(WalletManager.get_or_create_alpha_wallet)
-                balance = await asyncio.to_thread(WalletManager.get_sol_balance, alpha_data["public_key"])
-                max_sendable = max(0.0, balance - FEE_RESERVE_SOL)
-                if max_sendable <= 0.0001:
-                    await update.message.reply_text(f"❌ Insufficient Alpha balance ({balance:.4f} SOL). Need reserve for gas.")
-                    return
-
-                withdraw_amount = max_sendable
-                if len(parts) >= 2 and parts[1].lower() != "all":
-                    amt_parsed = parse_positive_float(parts[1], max_val=max_sendable)
-                    if amt_parsed is not None and amt_parsed <= max_sendable:
-                        withdraw_amount = amt_parsed
-                    else:
-                        await update.message.reply_text(f"❌ Requested amount exceeds maximum sendable ({max_sendable:.4f} SOL).")
-                        return
-
-                kp = WalletManager.get_alpha_keypair()
-                status_msg = await update.message.reply_text(f"⏳ <i>Sending {withdraw_amount:.4f} SOL from Alpha wallet...</i>", parse_mode=ParseMode.HTML)
-                success, sig_or_err = await asyncio.to_thread(WalletManager.transfer_sol, kp, dest_addr, withdraw_amount)
-                if success:
-                    await status_msg.edit_text(
-                        f"👑 <b>Alpha Funds Withdrawn!</b>\n\n"
-                        f"💸 Sent <code>{withdraw_amount:.4f} SOL</code>\n"
-                        f"📬 To: <code>{dest_addr}</code>\n\n"
-                        f"🔗 <a href='https://solscan.io/tx/{sig_or_err}'>View on Solscan</a>",
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
-                else:
-                    await status_msg.edit_text(f"❌ Alpha withdrawal failed: {html.escape(sig_or_err)}")
+        # Set Copy Buy Amount
+        elif state_type == UserInteractionState.SET_COPY_AMOUNT:
+            USER_STATE_MACHINE.clear(user_id)
+            amt = parse_positive_float(text, max_val=100.0)
+            if amt is None:
+                await update.message.reply_text("❌ Please enter a valid SOL amount (e.g. <code>0.2</code>).")
                 return
 
-            # Custom SOL to USDT
-            elif state_type == "custom_sol_to_usdt":
-                del USER_STATES[user_id]
-                amt = parse_positive_float(text, max_val=500.0)
-                if amt is None:
-                    await update.message.reply_text("❌ Please enter a valid positive SOL amount.")
-                    return
-                await execute_sol_to_usdt_action(update, context, user_id, amt)
+            SettingsManager.update_user_settings(user_id, {"copy_buy_amount_sol": amt})
+            await update.message.reply_text(f"✅ <b>Copy Buy Size set to {amt} SOL!</b>", parse_mode=ParseMode.HTML)
+            text_out, markup_out = format_copy_menu(user_id)
+            await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
+            return
+
+        # Set Copy Slippage
+        elif state_type == UserInteractionState.SET_COPY_SLIPPAGE:
+            USER_STATE_MACHINE.clear(user_id)
+            pct = parse_positive_float(text, max_val=50.0)
+            if pct is None:
+                await update.message.reply_text("❌ Please enter a valid slippage percentage (e.g. <code>3.5</code>).")
                 return
 
-            # Custom USDT to SOL
-            elif state_type == "custom_usdt_to_sol":
-                del USER_STATES[user_id]
-                amt = parse_positive_float(text, max_val=50000.0)
-                if amt is None:
-                    await update.message.reply_text("❌ Please enter a valid positive USDT amount.")
-                    return
-                await execute_usdt_to_sol_action(update, context, user_id, amt)
+            bps = int(pct * 100)
+            SettingsManager.update_user_settings(user_id, {"slippage_bps": bps})
+            await update.message.reply_text(f"✅ <b>Slippage set to {pct:.1f}% ({bps} BPS)!</b>", parse_mode=ParseMode.HTML)
+            text_out, markup_out = format_copy_menu(user_id)
+            await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
+            return
+
+        # Set AI Trade Amount
+        elif state_type == UserInteractionState.SET_AI_AMOUNT:
+            USER_STATE_MACHINE.clear(user_id)
+            amt = parse_positive_float(text, max_val=100.0)
+            if amt is None:
+                await update.message.reply_text("❌ Please enter a valid SOL amount (e.g. <code>0.1</code>).")
                 return
 
-            # Import Existing Wallet
-            elif state_type == "import_wallet":
-                del USER_STATES[user_id]
-                delete_failed = False
-                try:
-                    # Security: Delete raw private key message from chat immediately
-                    await update.message.delete()
-                except Exception:
-                    delete_failed = True
+            SettingsManager.update_user_settings(user_id, {"ai_trade_amount_sol": amt})
+            await update.message.reply_text(f"✅ <b>AI Trade Size set to {amt} SOL!</b>", parse_mode=ParseMode.HTML)
+            text_out, markup_out = await format_ai_menu(user_id)
+            await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
+            return
 
-                success, pubkey_imported, msg = WalletManager.import_wallet(user_id, text)
-                if success:
-                    sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey_imported)
-                    usdt_bal = await asyncio.to_thread(WalletManager.get_usdt_balance, pubkey_imported)
-                    warning_notice = ""
-                    if delete_failed:
-                        warning_notice = "\n\n⚠️ <b>SECURITY ALERT:</b> <i>Could not automatically delete your message containing the private key. Please manually delete it from this chat immediately for security!</i>"
-                    else:
-                        warning_notice = "\n\n🔒 <i>Your message containing the key was deleted automatically from this chat.</i>"
-                    succ_text = (
-                        "🎉 <b>WALLET IMPORTED SUCCESSFULLY!</b>\n\n"
-                        "📬 <b>Connected Address:</b>\n"
-                        f"<code>{pubkey_imported}</code> <i>(tap to copy)</i>\n\n"
-                        f"💰 <b>Balance:</b> <code>{sol_bal:.4f} SOL</code> | <code>{usdt_bal:.2f} USDT</code>\n\n"
-                        f"🔒 <i>Your private key is secured with AES-256 encryption.</i>{warning_notice}"
-                    )
-                    _, markup = await format_main_menu(user_id)
-                    await update.effective_chat.send_message(succ_text, parse_mode=ParseMode.HTML, reply_markup=markup)
-                else:
-                    warning_notice = ""
-                    if delete_failed:
-                        warning_notice = "\n\n⚠️ <b>SECURITY ALERT:</b> <i>Please manually delete your message containing the private key immediately!</i>"
-                    await update.effective_chat.send_message(f"❌ <b>Import Failed:</b> {html.escape(msg)}{warning_notice}\n\nTry again via /import or type /cancel to abort.", parse_mode=ParseMode.HTML)
+        # Set AI TP / SL
+        elif state_type == UserInteractionState.SET_AI_TPSL:
+            USER_STATE_MACHINE.clear(user_id)
+            parts = text.split()
+            if len(parts) < 2:
+                await update.message.reply_text("Usage: <code>&lt;take_profit_pct&gt; &lt;stop_loss_pct&gt;</code> (e.g. <code>40 15</code>)", parse_mode=ParseMode.HTML)
                 return
 
-            # Set Target Wallet for Copy Trading
-            elif state_type == "set_target_wallet":
-                del USER_STATES[user_id]
-                target_addr = MarketSniffer.extract_solana_address(text) or text.strip()
-                if not MarketSniffer.is_valid_solana_address(target_addr):
-                    await update.message.reply_text("❌ Invalid Solana wallet address. Please provide a valid Base58 address.")
-                    return
-
-                SettingsManager.update_user_settings(user_id, {"target_wallet": target_addr, "last_seen_sig": ""})
-                await update.message.reply_text(f"✅ <b>Target Wallet Set!</b>\n<code>{target_addr}</code>\n\nReturning to Copy Trading menu...", parse_mode=ParseMode.HTML)
-                text_out, markup_out = format_copy_menu(user_id)
-                await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
+            tp = parse_positive_float(parts[0], max_val=1000.0)
+            sl = parse_positive_float(parts[1], max_val=99.0)
+            if tp is None or sl is None:
+                await update.message.reply_text("❌ Invalid TP or SL percentages.")
                 return
 
-            # Set Copy Buy Amount
-            elif state_type == "set_copy_amount":
-                del USER_STATES[user_id]
-                amt = parse_positive_float(text, max_val=100.0)
-                if amt is None:
-                    await update.message.reply_text("❌ Please enter a valid SOL amount (e.g. <code>0.2</code>).")
-                    return
-
-                SettingsManager.update_user_settings(user_id, {"copy_buy_amount_sol": amt})
-                await update.message.reply_text(f"✅ <b>Copy Buy Size set to {amt} SOL!</b>", parse_mode=ParseMode.HTML)
-                text_out, markup_out = format_copy_menu(user_id)
-                await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
-                return
-
-            # Set Copy Slippage
-            elif state_type == "set_copy_slippage":
-                del USER_STATES[user_id]
-                pct = parse_positive_float(text, max_val=50.0)
-                if pct is None:
-                    await update.message.reply_text("❌ Please enter a valid slippage percentage (e.g. <code>3.5</code>).")
-                    return
-
-                bps = int(pct * 100)
-                SettingsManager.update_user_settings(user_id, {"slippage_bps": bps})
-                await update.message.reply_text(f"✅ <b>Slippage set to {pct:.1f}% ({bps} BPS)!</b>", parse_mode=ParseMode.HTML)
-                text_out, markup_out = format_copy_menu(user_id)
-                await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
-                return
-
-            # Set AI Trade Amount
-            elif state_type == "set_ai_amount":
-                del USER_STATES[user_id]
-                amt = parse_positive_float(text, max_val=100.0)
-                if amt is None:
-                    await update.message.reply_text("❌ Please enter a valid SOL amount (e.g. <code>0.1</code>).")
-                    return
-
-                SettingsManager.update_user_settings(user_id, {"ai_trade_amount_sol": amt})
-                await update.message.reply_text(f"✅ <b>AI Trade Size set to {amt} SOL!</b>", parse_mode=ParseMode.HTML)
-                text_out, markup_out = await format_ai_menu(user_id)
-                await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
-                return
-
-            # Set AI TP / SL
-            elif state_type == "set_ai_tpsl":
-                del USER_STATES[user_id]
-                parts = text.split()
-                if len(parts) < 2:
-                    await update.message.reply_text("Usage: <code>&lt;take_profit_pct&gt; &lt;stop_loss_pct&gt;</code> (e.g. <code>40 15</code>)", parse_mode=ParseMode.HTML)
-                    return
-
-                tp = parse_positive_float(parts[0], max_val=1000.0)
-                sl = parse_positive_float(parts[1], max_val=99.0)
-                if tp is None or sl is None:
-                    await update.message.reply_text("❌ Invalid TP or SL percentages.")
-                    return
-
-                SettingsManager.update_user_settings(user_id, {"ai_take_profit_pct": tp, "ai_stop_loss_pct": sl})
-                await update.message.reply_text(f"✅ <b>AI Take Profit set to +{tp:.0f}%, Stop Loss set to -{sl:.0f}%!</b>", parse_mode=ParseMode.HTML)
-                text_out, markup_out = await format_ai_menu(user_id)
-                await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
-                return
+            SettingsManager.update_user_settings(user_id, {"ai_take_profit_pct": tp, "ai_stop_loss_pct": sl})
+            await update.message.reply_text(f"✅ <b>AI Take Profit set to +{tp:.0f}%, Stop Loss set to -{sl:.0f}%!</b>", parse_mode=ParseMode.HTML)
+            text_out, markup_out = await format_ai_menu(user_id)
+            await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
+            return
 
     # 4. Check if text contains a valid Solana CA (direct CA, "CA: ...", DexScreener/Pump URLs)
     if extracted_ca:
@@ -1061,6 +1135,9 @@ async def execute_sol_to_usdt_action(
             status_msg = await update.message.reply_text(status_text, parse_mode=ParseMode.HTML)
 
         keypair = WalletManager.get_keypair(user_id)
+        if not keypair:
+            await status_msg.edit_text("❌ Error loading wallet keys. Please check /wallet.")
+            return
         success, sig_or_err, quote = await asyncio.to_thread(
             JupiterSwapEngine.swap_sol_to_usdt, keypair, amount_sol
         )
@@ -1115,6 +1192,9 @@ async def execute_usdt_to_sol_action(
             status_msg = await update.message.reply_text(status_text, parse_mode=ParseMode.HTML)
 
         keypair = WalletManager.get_keypair(user_id)
+        if not keypair:
+            await status_msg.edit_text("❌ Error loading wallet keys. Please check /wallet.")
+            return
         success, sig_or_err, quote = await asyncio.to_thread(
             JupiterSwapEngine.swap_usdt_to_sol, keypair, amount_usdt
         )
@@ -1225,7 +1305,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         new_mode = "MANUAL" if s.get("mode") == "COPY" else "COPY"
         if new_mode == "COPY" and not s.get("target_wallet"):
             await safe_answer(query, "Please set a Target Wallet first!", show_alert=True)
-            USER_STATES[user_id] = {"type": "set_target_wallet", "_ts": time.time()}
+            USER_STATE_MACHINE.transition(user_id, UserInteractionState.SET_TARGET_WALLET)
             await query.message.reply_text("👤 <b>Set Target Wallet:</b>\nReply with the Solana wallet address you want to copy trade:", parse_mode=ParseMode.HTML)
             return
         SettingsManager.update_user_settings(user_id, {"mode": new_mode})
@@ -1245,19 +1325,19 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     if data == "prompt_set_target_wallet":
         await safe_answer(query)
-        USER_STATES[user_id] = {"type": "set_target_wallet", "_ts": time.time()}
+        USER_STATE_MACHINE.transition(user_id, UserInteractionState.SET_TARGET_WALLET)
         await query.message.reply_text("👤 <b>Set Target Wallet:</b>\nReply with the Solana wallet address you wish to copy trade:", parse_mode=ParseMode.HTML)
         return
 
     if data == "prompt_set_copy_amount":
         await safe_answer(query)
-        USER_STATES[user_id] = {"type": "set_copy_amount", "_ts": time.time()}
+        USER_STATE_MACHINE.transition(user_id, UserInteractionState.SET_COPY_AMOUNT)
         await query.message.reply_text("💸 <b>Set Copy Buy Size:</b>\nReply with the SOL amount to spend per trade (e.g. <code>0.2</code>):", parse_mode=ParseMode.HTML)
         return
 
     if data == "prompt_copy_slippage":
         await safe_answer(query)
-        USER_STATES[user_id] = {"type": "set_copy_slippage", "_ts": time.time()}
+        USER_STATE_MACHINE.transition(user_id, UserInteractionState.SET_COPY_SLIPPAGE)
         await query.message.reply_text("⚡ <b>Set Slippage:</b>\nReply with your slippage tolerance percentage (e.g. <code>3.0</code>):", parse_mode=ParseMode.HTML)
         return
 
@@ -1280,7 +1360,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await safe_answer(query, "⚠️ Security Alert: Wallet import can only be accessed in private chat with the bot.", show_alert=True)
             return
         await safe_answer(query)
-        USER_STATES[user_id] = {"type": "import_wallet"}
+        USER_STATE_MACHINE.transition(user_id, UserInteractionState.IMPORT_WALLET)
         prompt_text = (
             "📥 <b>IMPORT EXISTING WALLET</b>\n\n"
             "Reply with your Phantom or Solflare <b>Base58 Private Key</b> (or JSON byte array):\n\n"
@@ -1386,13 +1466,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     if data == "prompt_custom_sol_usdt":
         await safe_answer(query)
-        USER_STATES[user_id] = {"type": "custom_sol_to_usdt", "_ts": time.time()}
+        USER_STATE_MACHINE.transition(user_id, UserInteractionState.CUSTOM_SOL_TO_USDT)
         await query.message.reply_text("✏️ Reply with the amount of SOL to swap to USDT (e.g. <code>0.45</code>):", parse_mode=ParseMode.HTML)
         return
 
     if data == "prompt_custom_usdt_sol":
         await safe_answer(query)
-        USER_STATES[user_id] = {"type": "custom_usdt_to_sol", "_ts": time.time()}
+        USER_STATE_MACHINE.transition(user_id, UserInteractionState.CUSTOM_USDT_TO_SOL)
         await query.message.reply_text("✏️ Reply with the amount of USDT to swap to SOL (e.g. <code>25.0</code>):", parse_mode=ParseMode.HTML)
         return
 
@@ -1445,7 +1525,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await safe_answer(query, "⚠️ Withdrawals can only be initiated in private chat.", show_alert=True)
             return
         await safe_answer(query)
-        USER_STATES[user_id] = {"type": "withdraw", "_ts": time.time()}
+        USER_STATE_MACHINE.transition(user_id, UserInteractionState.WITHDRAW)
         await query.message.reply_text(
             "💸 <b>Withdraw SOL</b>\n\n"
             "Please reply with your destination Solana address and amount:\n"
@@ -1483,6 +1563,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     if data.startswith("refresh:"):
         await safe_answer(query)
         mint = data.split(":", 1)[1]
+        if not MarketSniffer.is_valid_solana_address(mint):
+            await query.message.reply_text("❌ Invalid token address.", parse_mode=ParseMode.HTML)
+            return
         report = await asyncio.to_thread(MarketSniffer.sniff, mint)
         pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
         sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
@@ -1497,6 +1580,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     if data.startswith("ai_scan:"):
         await safe_answer(query)
         mint = data.split(":", 1)[1]
+        if not MarketSniffer.is_valid_solana_address(mint):
+            await query.message.reply_text("❌ Invalid token address.", parse_mode=ParseMode.HTML)
+            return
         settings = SettingsManager.get_user_settings(user_id)
         strategy = settings.get("ai_strategy", "BALANCED")
         eval_res = await asyncio.to_thread(AITradingEngine.evaluate_token, mint, strategy=strategy)
@@ -1505,7 +1591,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         reason = eval_res.get("reason", "N/A")
         badge = "🟢 BUY RECOMMENDED" if decision == "BUY" else "🔴 PASS / CAUTION"
         ai_text = (
-            f"⚡ <b>TOKEN PATTERN & SAFETY ANALYSIS ({strategy})</b>\n\n"
+            f"⚡ <b>TOKEN PATTERN & SAFETY ANALYSIS ({html.escape(str(strategy))})</b>\n\n"
             f"🪙 <b>Token:</b> <code>{mint}</code>\n"
             f"🎯 <b>Recommendation:</b> <b>{badge}</b>\n"
             f"📊 <b>Confidence:</b> <code>{confidence:.0f}%</code>\n"
@@ -1518,7 +1604,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
     if data.startswith("custom_buy:"):
         await safe_answer(query)
         mint = data.split(":", 1)[1]
-        USER_STATES[user_id] = {"type": "custom_buy", "mint": mint, "_ts": time.time()}
+        if not MarketSniffer.is_valid_solana_address(mint):
+            await query.message.reply_text("❌ Invalid token address.", parse_mode=ParseMode.HTML)
+            return
+        USER_STATE_MACHINE.transition(user_id, UserInteractionState.CUSTOM_BUY, mint=mint)
         await query.message.reply_text("✏️ <b>Custom Buy:</b> Reply with the amount of SOL to spend (e.g. <code>0.35</code>):", parse_mode=ParseMode.HTML)
         return
 
@@ -1564,6 +1653,9 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             )
 
             keypair = WalletManager.get_keypair(user_id)
+            if not keypair:
+                await status_msg.edit_text("❌ Error loading wallet keys. Please check /wallet.")
+                return
             success, sig_or_err, quote = await asyncio.to_thread(
                 JupiterSwapEngine.execute_sell, keypair, mint, percentage=pct
             )
@@ -1623,7 +1715,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
         if data == "alpha_withdraw_prompt":
             await safe_answer(query)
-            USER_STATES[user_id] = {"type": "alpha_withdraw", "_ts": time.time()}
+            USER_STATE_MACHINE.transition(user_id, UserInteractionState.ALPHA_WITHDRAW)
             await query.message.reply_text(
                 "💸 <b>Withdraw Alpha Earnings</b>\n\n"
                 "Reply with your personal Solana address:\n"
@@ -1641,14 +1733,13 @@ async def background_trader_worker(application: Application):
     """
     logger.info("🚀 Background Copy Trading & AI Autopilot worker loop started.")
     initialized_targets = set()
-    last_market_scan_time = 0.0
 
     while application.running:
         try:
-            now = time.time()
-
             # --- 1. COPY TRADING MONITOR ---
             active_copy = SettingsManager.get_active_copy_traders()
+            current_targets = {s.get("target_wallet", "").strip() for _, s in active_copy if s.get("target_wallet")}
+            initialized_targets.intersection_update(current_targets)
             for user_id, settings in active_copy:
                 if not application.running:
                     break
@@ -1683,7 +1774,11 @@ async def background_trader_worker(application: Application):
                     for sig, swap_info in new_swaps:
                         SettingsManager.update_user_settings(user_id, {"last_seen_sig": sig})
 
-                        trade_res = await asyncio.to_thread(CopyTradingEngine.execute_mirrored_trade, user_id, swap_info, settings)
+                        async with UserTradeLock(user_id) as acquired:
+                            if not acquired:
+                                logger.warning(f"Skipping copy trade for user {user_id}: trade already in progress")
+                                continue
+                            trade_res = await asyncio.to_thread(CopyTradingEngine.execute_mirrored_trade, user_id, swap_info, settings)
                         if trade_res:
                             action = trade_res.get("action", "SWAP")
                             mint = trade_res.get("mint", "")
