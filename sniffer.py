@@ -140,7 +140,12 @@ class MarketSniffer:
             buys_m5 = int(m5_txns.get("buys") or 0)
             sells_m5 = int(m5_txns.get("sells") or 0)
 
-            pair_url = best_pair.get("url") or f"https://dexscreener.com/solana/{mint_clean}"
+            raw_pair_url = best_pair.get("url") or ""
+            pair_url = (
+                raw_pair_url
+                if isinstance(raw_pair_url, str) and raw_pair_url.startswith("https://")
+                else f"https://dexscreener.com/solana/{mint_clean}"
+            )
 
             res_data = {
                 "name": name,
@@ -189,7 +194,7 @@ class MarketSniffer:
                     data = res.json()
                     if isinstance(data, list):
                         for item in data:
-                            if item.get("chainId") == "solana":
+                            if isinstance(item, dict) and item.get("chainId") == "solana":
                                 addr = item.get("tokenAddress")
                                 if addr and addr not in mints and cls.is_valid_solana_address(addr):
                                     mints.append(addr)
@@ -273,7 +278,10 @@ class MarketSniffer:
                         audit["warnings"].append(f"⚠️ Top 10 holders own {top10_sum:.1f}% (High dump risk)")
 
                 # 4. RugCheck Risk Score & Metadata
-                score = data.get("score", 0)
+                try:
+                    score = float(data.get("score") or 0)
+                except (ValueError, TypeError):
+                    score = 0.0
                 audit["score"] = score
                 audit["token_meta"] = data.get("tokenMeta") or {}
 

@@ -28,6 +28,7 @@ class TradingMode(str, Enum):
     """Explicit finite state machine for user trading modes."""
     MANUAL = "MANUAL"
     COPY = "COPY"
+    AI = "AI"
 
 
 VALID_TRADING_MODES = {m.value for m in TradingMode}
@@ -150,14 +151,26 @@ class SettingsManager:
             return []
         active = []
         for uid_str, s in all_data.items():
+            if not isinstance(s, dict) or not str(uid_str).lstrip("-").isdigit():
+                continue
             if s.get("mode") == "COPY" and s.get("target_wallet"):
                 active.append((int(uid_str), s))
         return active
 
     @classmethod
     def get_active_ai_traders(cls) -> List[Tuple[int, dict]]:
-        """Deprecated: Returns empty list. AI Autopilot is managed exclusively by Chatters AI Council."""
-        return []
+        """Returns list of (user_id, settings) where mode == 'AI' for standalone AI Autopilot."""
+        try:
+            all_data = cls._load_all()
+        except Exception:
+            return []
+        active = []
+        for uid_str, s in all_data.items():
+            if not isinstance(s, dict) or not str(uid_str).lstrip("-").isdigit():
+                continue
+            if s.get("mode") == "AI":
+                active.append((int(uid_str), s))
+        return active
 
 
 class CopyTradingEngine:
@@ -190,14 +203,37 @@ class CopyTradingEngine:
                 mint = b.get("mint")
                 ui_amt = float(b.get("uiTokenAmount", {}).get("uiAmount") or 0.0)
                 if mint:
-                    pre_map[mint] = ui_amt
+                    pre_map[mint] = pre_map.get(mint, 0.0) + ui_amt
 
         for b in post_balances:
             if b.get("owner") == target_wallet:
                 mint = b.get("mint")
                 ui_amt = float(b.get("uiTokenAmount", {}).get("uiAmount") or 0.0)
                 if mint:
-                    post_map[mint] = ui_amt
+                    post_map[mint] = post_map.get(mint, 0.0) + ui_amt
+
+        # Detect whether target actually spent base currency (SOL / WSOL / USDC / USDT)
+        # Prevents unsolicited spam/honeypot airdrops to a whale from triggering copy BUYs
+        spent_base_asset = False
+        for base_mint in (SOL_MINT, USDT_MINT, USDC_MINT):
+            if (post_map.get(base_mint, 0.0) - pre_map.get(base_mint, 0.0)) < -0.000001:
+                spent_base_asset = True
+                break
+
+        if not spent_base_asset:
+            tx_msg = (tx_data.get("transaction") or {}).get("message") or {}
+            acc_keys = tx_msg.get("accountKeys") or []
+            pre_lamports_list = meta.get("preBalances") or []
+            post_lamports_list = meta.get("postBalances") or []
+            tx_fee = int(meta.get("fee") or 0)
+            for idx, key_entry in enumerate(acc_keys):
+                pubkey_str = key_entry.get("pubkey") if isinstance(key_entry, dict) else str(key_entry)
+                if pubkey_str == target_wallet and idx < len(pre_lamports_list) and idx < len(post_lamports_list):
+                    sol_spent_lamports = int(pre_lamports_list[idx]) - int(post_lamports_list[idx])
+                    # Must exceed plain tx fee + small dust margin (0.0001 SOL) to count as a purchase
+                    if sol_spent_lamports > (tx_fee + 100_000):
+                        spent_base_asset = True
+                    break
 
         # Check all unique mints (excluding base SOL, USDT, and USDC to avoid stablecoin copy buys)
         all_mints = set(pre_map.keys()) | set(post_map.keys())
@@ -211,6 +247,9 @@ class CopyTradingEngine:
             diff = post_amt - pre_amt
 
             if diff > 0.000001:
+                if not spent_base_asset:
+                    # Target received tokens without spending SOL/WSOL/USDC/USDT -> airdrop/transfer, skip
+                    continue
                 # Target BOUGHT this token
                 return {
                     "action": "BUY",
@@ -232,9 +271,35 @@ class CopyTradingEngine:
         return None
 
     @classmethod
-    def get_recent_swaps(cls, target_wallet: str, last_seen_sig: str = "") -> List[Tuple[str, dict]]:
+    def get_latest_signature(cls, target_wallet: str) -> Optional[str]:
+        """Returns the most recent confirmed signature for target_wallet without fetching full transactions."""
+        try:
+            payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getSignaturesForAddress",
+                "params": [target_wallet, {"limit": 1}],
+            }
+            res_data = WalletManager._post_rpc(payload, timeout=6.0)
+            if not res_data or "result" not in res_data:
+                return None
+            items = res_data.get("result") or []
+            if items and isinstance(items[0], dict):
+                return items[0].get("signature")
+        except Exception as e:
+            print(f"Error fetching latest signature for {target_wallet}: {e}")
+        return None
+
+    @classmethod
+    def get_recent_swaps(
+        cls,
+        target_wallet: str,
+        last_seen_sig: str = "",
+        user_id: Optional[int] = None,
+    ) -> List[Tuple[str, dict]]:
         """
         Polls recent signatures for target_wallet and parses any executed swaps with FIFO deduplication.
+        Only inspects signatures strictly newer than `last_seen_sig` and scopes deduplication per user.
         Returns list of (sig, swap_info).
         """
         swaps = []
@@ -253,12 +318,17 @@ class CopyTradingEngine:
                 return []
 
             sigs = [s["signature"] for s in (res_data.get("result") or []) if isinstance(s, dict) and s.get("signature")]
-            for sig in reversed(sigs):  # Process chronologically
-                if sig == last_seen_sig:
-                    continue
+            # Only take signatures strictly newer than last_seen_sig (sigs is newest-first)
+            new_sigs = []
+            for s in sigs:
+                if last_seen_sig and s == last_seen_sig:
+                    break
+                new_sigs.append(s)
 
+            for sig in reversed(new_sigs):  # Process chronologically (oldest new -> newest)
+                dedup_key = (user_id, sig) if user_id is not None else sig
                 with cls._lock:
-                    if sig in cls._seen_signatures_set:
+                    if dedup_key in cls._seen_signatures_set:
                         continue
 
                     # Strict FIFO eviction ensures recently seen transactions are NEVER prematurely evicted
@@ -266,8 +336,8 @@ class CopyTradingEngine:
                         oldest = cls._seen_signatures_order.popleft()
                         cls._seen_signatures_set.discard(oldest)
 
-                    cls._seen_signatures_set.add(sig)
-                    cls._seen_signatures_order.append(sig)
+                    cls._seen_signatures_set.add(dedup_key)
+                    cls._seen_signatures_order.append(dedup_key)
 
                 # Fetch parsed transaction
                 tx_payload = {
@@ -313,8 +383,22 @@ class CopyTradingEngine:
             amount_sol = float(settings.get("copy_buy_amount_sol", 0.1))
             slippage = int(settings.get("slippage_bps", DEFAULT_SLIPPAGE_BPS))
 
+            # Honeypot gate: block confirmed active freeze authority before mirroring a buy
+            try:
+                from sniffer import MarketSniffer
+                sec_audit = MarketSniffer.get_security_audit(mint)
+                if sec_audit.get("freeze_authority") == "ACTIVE":
+                    return {
+                        "success": False,
+                        "action": "BUY",
+                        "mint": mint,
+                        "error": "Blocked honeypot: token has active freeze authority.",
+                    }
+            except Exception:
+                pass
+
             pubkey = str(keypair.pubkey())
-            user_sol = WalletManager.get_sol_balance(pubkey)
+            user_sol = WalletManager.get_sol_balance(pubkey, force_refresh=True)
             needed = amount_sol + FEE_RESERVE_SOL
             if user_sol < needed:
                 return {

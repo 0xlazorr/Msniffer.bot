@@ -1,3 +1,4 @@
+import math
 import os
 from pathlib import Path
 from dotenv import load_dotenv
@@ -23,9 +24,17 @@ except ValueError:
     ADMIN_USER_ID = 0
 
 # Solana RPC Endpoint
-RPC_ENDPOINT = os.getenv(
+_raw_rpc = os.getenv(
     "RPC_ENDPOINT", "https://api.mainnet-beta.solana.com"
 ).strip()
+RPC_ENDPOINT = (
+    _raw_rpc
+    if _raw_rpc.startswith(("https://", "http://"))
+    else "https://api.mainnet-beta.solana.com"
+)
+
+# Optional Fernet master key supplied via environment (takes precedence over data/master.key)
+MASTER_KEY_ENV = os.getenv("MASTER_KEY", "").strip()
 
 # Jupiter Swap API v1
 JUPITER_QUOTE_API = "https://api.jup.ag/swap/v1/quote"
@@ -47,9 +56,25 @@ FEE_RESERVE_SOL = 0.005  # Keep 0.005 SOL reserved for transaction fees
 
 try:
     _raw_fee = float(os.getenv("FEE_PERCENT", "0.01"))
-    FEE_PERCENT = max(0.0, min(_raw_fee, 0.05))  # Max 5.0% fee routed to Alpha wallet
+    FEE_PERCENT = (
+        max(0.0, min(_raw_fee, 0.05))
+        if math.isfinite(_raw_fee)
+        else 0.01
+    )  # Max 5.0% fee routed to Alpha wallet
 except ValueError:
     FEE_PERCENT = 0.01
+
+# Pre-sign swap transaction verification (local instruction inspection + RPC simulateTransaction)
+PRE_SIGN_VERIFY_ENABLED = os.getenv("PRE_SIGN_VERIFY_ENABLED", "true").lower() in ("true", "1", "yes")
+try:
+    _raw_overhead = float(os.getenv("MAX_SWAP_OVERHEAD_SOL", "0.05"))
+    MAX_SWAP_OVERHEAD_SOL = (
+        max(0.005, min(_raw_overhead, 0.5))
+        if math.isfinite(_raw_overhead)
+        else 0.05
+    )
+except ValueError:
+    MAX_SWAP_OVERHEAD_SOL = 0.05
 
 PRIORITY_FEE_MODE = os.getenv("PRIORITY_FEE_MODE", "auto").strip()
 
@@ -85,7 +110,7 @@ try:
 except ValueError:
     ORCHESTRATOR_EXECUTION_USER_ID = ADMIN_USER_ID
 
-ORCHESTRATOR_HTTP_ENABLED = os.getenv("ORCHESTRATOR_HTTP_ENABLED", "true").lower() in ("true", "1", "yes")
+ORCHESTRATOR_HTTP_ENABLED = os.getenv("ORCHESTRATOR_HTTP_ENABLED", "false").lower() in ("true", "1", "yes")
 try:
     ORCHESTRATOR_HTTP_PORT = int(os.getenv("ORCHESTRATOR_HTTP_PORT", "8088"))
 except ValueError:

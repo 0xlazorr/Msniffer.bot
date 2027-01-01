@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import threading
 import requests
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -22,8 +23,9 @@ class AITradingEngine:
     and seamlessly plugs in OpenAI, Grok (xAI), or Anthropic Claude when configured.
     """
 
-    # Memory cache to throttle repeated evaluations of recently audited mints
-    _recently_checked_mints: Dict[str, float] = {}
+    # Memory cache to throttle repeated evaluations of recently audited mints (keyed by strategy, mint)
+    _recently_checked_mints: Dict[Tuple[str, str], float] = {}
+    _cache_lock: threading.RLock = threading.RLock()
 
     @classmethod
     def get_status(cls) -> Dict[str, Any]:
@@ -163,12 +165,12 @@ Respond STRICTLY in JSON format with no markdown wrappers:
         if risk_tag == "DANGER" or any(d in risk_str for d in ("DANGER", "HIGH RISK", "HONEYPOT", "ZERO LIQUIDITY")):
             return {"decision": "SKIP", "confidence": 0.0, "score": 0, "reason": "Security: High risk warnings detected", "pattern": "Malicious Rug"}
 
-        liq = market.get("liquidity_usd", 0.0)
-        top10 = security.get("top10_pct", 0.0)
-        m5 = market.get("m5", 0.0)
-        h1 = market.get("h1", 0.0)
-        buys_m5 = market.get("buys_m5", 0)
-        sells_m5 = market.get("sells_m5", 0)
+        liq = float(market.get("liquidity_usd") or 0.0)
+        top10 = float(security.get("top10_pct") or 0.0)
+        m5 = float(market.get("m5") or 0.0)
+        h1 = float(market.get("h1") or 0.0)
+        buys_m5 = int(market.get("buys_m5") or 0)
+        sells_m5 = int(market.get("sells_m5") or 0)
 
         # Pattern scoring: 0 - 100
         score = 50
@@ -300,14 +302,16 @@ Respond STRICTLY in JSON format with no markdown wrappers:
             if mint in user_positions:
                 continue
 
-            # Don't re-audit same token if evaluated in last 3 minutes
-            last_checked = cls._recently_checked_mints.get(mint, 0)
-            if (now - last_checked) < 180:
-                continue
+            # Don't re-audit same token for same strategy if evaluated in last 3 minutes
+            cache_key = (strategy, mint)
+            with cls._cache_lock:
+                last_checked = cls._recently_checked_mints.get(cache_key, 0.0)
+                if (now - last_checked) < 180:
+                    continue
 
-            cls._recently_checked_mints[mint] = now
-            if len(cls._recently_checked_mints) > 200:
-                cls._recently_checked_mints.pop(next(iter(cls._recently_checked_mints)))
+                cls._recently_checked_mints[cache_key] = now
+                if len(cls._recently_checked_mints) > 200:
+                    cls._recently_checked_mints.pop(next(iter(cls._recently_checked_mints)))
 
             try:
                 # Fast pre-filter: Check DexScreener market first

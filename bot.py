@@ -6,10 +6,16 @@ import socket
 import logging
 from typing import Dict, Any, Optional
 
-# Force IPv4 resolution to eliminate broken IPv6 route timeouts on Linux
+# Prefer IPv4 resolution when family is unspecified to avoid broken IPv6 route timeouts on Linux,
+# while preserving explicit AF_INET6 requests and falling back cleanly if IPv4 lookup fails.
 orig_getaddrinfo = socket.getaddrinfo
 def getaddrinfo_ipv4(host, port, family=0, type=0, proto=0, flags=0):
-    return orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+    if family == 0 and isinstance(host, str) and ":" not in host:
+        try:
+            return orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+        except socket.gaierror:
+            pass
+    return orig_getaddrinfo(host, port, family, type, proto, flags)
 socket.getaddrinfo = getaddrinfo_ipv4
 
 from telegram import (
@@ -31,7 +37,7 @@ from telegram.ext import (
 import asyncio
 import math
 
-from config import BOT_TOKEN, FEE_RESERVE_SOL, ADMIN_USER_ID, USDT_MINT, DEFAULT_SLIPPAGE_BPS
+from config import BASE_DIR, BOT_TOKEN, FEE_RESERVE_SOL, ADMIN_USER_ID, USDT_MINT, DEFAULT_SLIPPAGE_BPS
 from wallet_manager import WalletManager
 from sniffer import MarketSniffer, format_currency
 from jupiter_swap import JupiterSwapEngine
@@ -115,6 +121,15 @@ USER_STATE_MACHINE = UserStateMachine()
 ACTIVE_ADMIN_ID = ADMIN_USER_ID
 
 USER_ACTIVE_TRADES: Dict[int, float] = {}
+_BACKGROUND_TASKS: set = set()
+
+
+def _track_task(coro) -> asyncio.Task:
+    """Schedules an asyncio background task with a strong reference until completion."""
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
 
 
 class UserTradeLock:
@@ -164,20 +179,20 @@ async def format_main_menu(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
 
     settings = SettingsManager.get_user_settings(user_id)
     mode = settings.get("mode", "MANUAL")
-    if mode == "AI":
-        mode = "MANUAL"
-        SettingsManager.update_user_settings(user_id, {"mode": "MANUAL"})
 
     if mode == "COPY":
         target = settings.get("target_wallet", "")
         target_display = f"<code>{target[:6]}...{target[-4:]}</code>" if target else "<i>(target not set)</i>"
         mode_badge = f"🎯 <b>Copy Trading</b> ({target_display})"
+    elif mode == "AI":
+        strat = settings.get("ai_strategy", "BALANCED")
+        mode_badge = f"🤖 <b>AI Autopilot</b> (<code>{html.escape(str(strat))}</code>)"
     else:
-        mode_badge = "🏛️ <b>AI Council Webhook Active</b>"
+        mode_badge = "⚡ <b>Manual Sniper Mode</b>"
 
     text = (
         "🐕🔎 <b>Market Sniffer</b>\n"
-        "<i>Solana Sniper, Copy Trader & AI Council Bridge</i>\n\n"
+        "<i>Standalone Solana Sniper, Copy Trader &amp; AI Autopilot</i>\n\n"
         "Paste any <b>Token Contract Address (CA)</b> to audit safety and trade instantly.\n\n"
         "📬 <b>Your Trading Wallet:</b>\n"
         f"<code>{pubkey}</code> <i>(tap to copy)</i>\n\n"
@@ -188,7 +203,7 @@ async def format_main_menu(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
     markup = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🎯 Copy Trading", callback_data="copy_menu"),
-            InlineKeyboardButton("🏛️ AI Council Status", callback_data="ai_menu"),
+            InlineKeyboardButton("🤖 AI Autopilot", callback_data="ai_menu"),
         ],
         [
             InlineKeyboardButton("⚡ Swap SOL ⇄ USDT", callback_data="swap_menu"),
@@ -279,34 +294,51 @@ def format_copy_menu(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
 
 
 async def format_ai_menu(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
-    """Displays AI Council Integration Status asynchronously without blocking event loop."""
+    """Displays standalone AI Autopilot dashboard powered by Market Sniffer's built-in engine."""
     pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
     sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey) if pubkey else 0.0
+    settings = SettingsManager.get_user_settings(user_id)
+    is_active = (settings.get("mode") == "AI")
+    strategy = settings.get("ai_strategy", "BALANCED")
+    trade_amt = float(settings.get("ai_trade_amount_sol", 0.1))
+    tp_pct = float(settings.get("ai_take_profit_pct", 30.0))
+    sl_pct = float(settings.get("ai_stop_loss_pct", 15.0))
+    ai_status = AITradingEngine.get_status()
+
+    status_str = "🟢 <b>ACTIVE (Scanning Breakouts &amp; TP/SL)</b>" if is_active else "⏸️ <b>PAUSED (Manual Mode)</b>"
+    toggle_btn_text = "⏸️ Pause AI Autopilot" if is_active else "▶️ Activate AI Autopilot"
 
     text = (
-        "🏛️ <b>CHATTERS AI COUNCIL INTEGRATION</b>\n"
+        "🤖 <b>STANDALONE AI AUTOPILOT</b>\n"
         "───────────────────────────────\n"
-        "🤖 <b>AI Deliberation & Autopilot:</b> 🟢 <b>Unified Council Active</b>\n"
-        "🐕 <b>Execution Bridge:</b> Market Sniffer Webhook (<code>127.0.0.1:8088</code>)\n"
+        f"📊 <b>Engine Status:</b> {status_str}\n"
+        f"🧠 <b>Evaluator:</b> {html.escape(str(ai_status.get('description', 'Algorithmic Engine')))}\n"
+        f"🎯 <b>Strategy:</b> <code>{html.escape(str(strategy))}</code>\n"
+        f"💸 <b>Trade Size:</b> <code>{trade_amt:.2f} SOL</code>\n"
+        f"📈 <b>Take Profit / Stop Loss:</b> <code>+{tp_pct:.0f}% / -{sl_pct:.0f}%</code>\n"
         f"💳 <b>Trading Wallet:</b> <code>{sol_bal:.4f} SOL</code>\n"
         "───────────────────────────────\n"
-        "<b>Active Council Protections:</b>\n"
-        "• <b>5 AI Agents:</b> Claude, GPT, DeepSeek, Gemini, Grok with 60% majority consensus.\n"
-        "• <b>2-Hour Token Seasoning:</b> Filters early pump-and-dump rugs; re-evaluates mature breakouts.\n"
-        "• <b>Smart Runner Exit Ratchet:</b> -20% Stop Loss ➔ Breakeven lock ➔ 25% peak trail.\n"
-        "• <b>Profit Vault:</b> Realized profits automatically swept into USDT.\n"
-        "───────────────────────────────\n"
-        "💡 <i>Autopilot is fully controlled in your Chatters group via</i> <code>/auto</code> <i>and</i> <code>/menu</code>."
+        "🛡️ <i>Hard safety gates enforce revoked mint/freeze authorities, liquidity floors, "
+        "and local pre-sign transaction verification before any automated swap.</i>"
     )
 
     markup = InlineKeyboardMarkup([
         [
-            InlineKeyboardButton("🎒 View My Positions", callback_data="positions_menu"),
-            InlineKeyboardButton("⚡ Quick Swap", callback_data="swap_menu"),
+            InlineKeyboardButton(toggle_btn_text, callback_data="toggle_ai_mode"),
         ],
         [
+            InlineKeyboardButton("🛡️ Conservative", callback_data="set_ai_strat:CONSERVATIVE"),
+            InlineKeyboardButton("⚖️ Balanced", callback_data="set_ai_strat:BALANCED"),
+            InlineKeyboardButton("🔥 Degen", callback_data="set_ai_strat:DEGEN"),
+        ],
+        [
+            InlineKeyboardButton("💸 Set Trade Size", callback_data="prompt_set_ai_amount"),
+            InlineKeyboardButton("📈 Set TP / SL", callback_data="prompt_set_ai_tpsl"),
+        ],
+        [
+            InlineKeyboardButton("🎒 My Positions", callback_data="positions_menu"),
             InlineKeyboardButton("🔙 Back to Home", callback_data="home_menu"),
-        ]
+        ],
     ])
     return text, markup
 
@@ -415,7 +447,12 @@ def build_audit_markup(
     return InlineKeyboardMarkup(keyboard)
 
 
-def format_audit_message(report: dict, sol_balance: float, token_balance: float = 0.0) -> str:
+def format_audit_message(
+    report: dict,
+    sol_balance: float,
+    token_balance: float = 0.0,
+    show_balances: bool = True,
+) -> str:
     """Formats comprehensive market and safety audit card with 4000-character safety limit"""
     mint = report.get("mint", "")
     market = report.get("market") or {}
@@ -442,20 +479,25 @@ def format_audit_message(report: dict, sol_balance: float, token_balance: float 
 
     dex_esc = html.escape(str(market.get("dex", "DEX")))
     risk_esc = html.escape(str(sec.get("risk_level", "UNKNOWN")))
+    price_native = float(market.get("price_native") or 0.0)
+    m5 = float(market.get("m5") or 0.0)
+    h1 = float(market.get("h1") or 0.0)
+    h24 = float(market.get("h24") or 0.0)
+    top10_pct = float(sec.get("top10_pct") or 0.0)
 
     lines = [
         "🐕🔎 <b>MARKET SNIFFER AUDIT</b>\n",
         f"🪙 <b>{name_esc}</b> (<code>${symbol_esc}</code>)",
         f"📝 <code>{mint}</code>\n",
         "📊 <b>Market Metrics:</b>",
-        f"• <b>Price:</b> {format_currency(market.get('price_usd'))} ({market.get('price_native', 0.0):.8f} SOL)",
+        f"• <b>Price:</b> {format_currency(market.get('price_usd'))} ({price_native:.8f} SOL)",
         f"• <b>Market Cap:</b> {format_currency(market.get('fdv'))}",
         f"• <b>Liquidity:</b> {format_currency(market.get('liquidity_usd'))} ({dex_esc})",
-        f"• <b>Changes:</b> 5m: <code>{market.get('m5', 0.0):+.1f}%</code> | 1h: <code>{market.get('h1', 0.0):+.1f}%</code> | 24h: <code>{market.get('h24', 0.0):+.1f}%</code>\n",
+        f"• <b>Changes:</b> 5m: <code>{m5:+.1f}%</code> | 1h: <code>{h1:+.1f}%</code> | 24h: <code>{h24:+.1f}%</code>\n",
         "🛡️ <b>Security & Honeypot Sniffer:</b>",
         f"• <b>Freeze Authority:</b> {freeze_str}",
         f"• <b>Mint Authority:</b> {mint_str}",
-        f"• <b>Top 10 Concentration:</b> {sec.get('top10_pct', 0.0):.1f}%",
+        f"• <b>Top 10 Concentration:</b> {top10_pct:.1f}%",
         f"• <b>Safety Rating:</b> <b>{risk_esc}</b>",
     ]
 
@@ -467,9 +509,10 @@ def format_audit_message(report: dict, sol_balance: float, token_balance: float 
         if len(warnings) > 6:
             lines.append(f"<i>...and {len(warnings) - 6} more warnings</i>")
 
-    lines.append(f"\n💳 <b>Your SOL Balance:</b> <code>{sol_balance:.4f} SOL</code>")
-    if token_balance > 0:
-        lines.append(f"🎒 <b>You Own:</b> <code>{token_balance:,.2f} ${symbol_esc}</code>")
+    if show_balances:
+        lines.append(f"\n💳 <b>Your SOL Balance:</b> <code>{sol_balance:.4f} SOL</code>")
+        if token_balance > 0:
+            lines.append(f"🎒 <b>You Own:</b> <code>{token_balance:,.2f} ${symbol_esc}</code>")
 
     lines.append("\n<i>Tap a button below to execute instant swap:</i>")
     msg_str = "\n".join(lines)
@@ -483,6 +526,9 @@ def format_audit_message(report: dict, sol_balance: float, token_balance: float 
 # ----------------------------------------------------
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /start command"""
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("🔒 For your privacy, please open a direct private chat with me to view your wallet and trading dashboard.")
+        return
     user_id = update.effective_user.id
     USER_STATE_MACHINE.clear(user_id)
     text, markup = await format_main_menu(user_id)
@@ -491,6 +537,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def swap_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /swap command"""
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("🔒 For your privacy, quick swaps are only available in a direct private chat with the bot.")
+        return
     user_id = update.effective_user.id
     USER_STATE_MACHINE.clear(user_id)
     text, markup = await format_swap_menu(user_id)
@@ -499,6 +548,9 @@ async def swap_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def positions_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /positions command"""
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("🔒 For your privacy, portfolio positions are only shown in a direct private chat with the bot.")
+        return
     user_id = update.effective_user.id
     USER_STATE_MACHINE.clear(user_id)
     text, markup = await format_positions_menu(user_id)
@@ -509,6 +561,9 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /cancel command"""
     user_id = update.effective_user.id
     USER_STATE_MACHINE.clear(user_id)
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("❌ Action cancelled.")
+        return
     text, markup = await format_main_menu(user_id)
     await update.message.reply_text("❌ Action cancelled.\n\n" + text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
@@ -540,7 +595,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "The bot will immediately analyze liquidity, honeypot safety, mint/freeze authorities, and provide 1-tap instant buy/sell buttons!\n\n"
         "🔒 <b>Security:</b> All private keys are stored on-server with AES-256 encryption."
     )
-    _, markup = await format_main_menu(user_id)
+    markup = None
+    if update.effective_chat and update.effective_chat.type == "private":
+        _, markup = await format_main_menu(user_id)
     if update.callback_query:
         await update.callback_query.message.reply_text(help_text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
     else:
@@ -549,6 +606,9 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def copy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /copy command"""
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("🔒 For your privacy, copy-trading settings can only be managed in a direct private chat with the bot.")
+        return
     user_id = update.effective_user.id
     USER_STATE_MACHINE.clear(user_id)
     text, markup = format_copy_menu(user_id)
@@ -557,6 +617,9 @@ async def copy_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def ai_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handles /ai command"""
+    if update.effective_chat.type != "private":
+        await update.message.reply_text("🔒 For your privacy, wallet balances and AI status are only shown in a direct private chat with the bot.")
+        return
     user_id = update.effective_user.id
     USER_STATE_MACHINE.clear(user_id)
     text, markup = await format_ai_menu(user_id)
@@ -694,13 +757,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     user_id = update.effective_user.id
     text = update.message.text.strip()
+    is_private = (update.effective_chat is not None and update.effective_chat.type == "private")
 
     # 0. Intercept Multi-Agent AI Orchestrator group chat consensus signals
     if await try_process_group_signal(update, context):
         return
 
     # 1. Handle explicit cancel
-    if text.lower() in ("/cancel", "cancel", "stop", "exit"):
+    if is_private and text.lower() in ("/cancel", "cancel", "stop", "exit"):
         USER_STATE_MACHINE.clear(user_id)
         text_out, markup_out = await format_main_menu(user_id)
         await update.message.reply_text("❌ Action cancelled.\n\n" + text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
@@ -709,8 +773,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # 2. Extract potential Solana address
     extracted_ca = MarketSniffer.extract_solana_address(text)
 
-    # 3. State machine (waiting for user inputs)
-    state = USER_STATE_MACHINE.get(user_id)
+    # 3. State machine (waiting for user inputs — strictly isolated to private chats)
+    state = USER_STATE_MACHINE.get(user_id) if is_private else None
     if state:
         state_type = state.get("type")
 
@@ -745,49 +809,54 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text("❌ Invalid destination Solana address.")
                 return
 
-            pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
-            balance = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
-            if balance <= FEE_RESERVE_SOL:
-                await update.message.reply_text(f"❌ Insufficient balance to cover gas fee reserve ({balance:.4f} SOL).")
-                return
-
-            if len(parts) >= 2 and parts[1].lower() != "all":
-                withdraw_amount = parse_positive_float(parts[1], max_val=balance)
-                if withdraw_amount is None:
-                    await update.message.reply_text("❌ Invalid withdrawal amount.")
+            async with UserTradeLock(user_id) as acquired:
+                if not acquired:
+                    await update.message.reply_text("⏳ <b>Transaction in progress:</b> Please wait for your previous transaction to complete.", parse_mode=ParseMode.HTML)
                     return
-            else:
-                withdraw_amount = balance - FEE_RESERVE_SOL
 
-            if withdraw_amount <= 0 or withdraw_amount > (balance - FEE_RESERVE_SOL):
-                await update.message.reply_text(f"❌ Max withdrawable amount is {balance - FEE_RESERVE_SOL:.4f} SOL.")
-                return
+                pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
+                balance = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey, True)
+                if balance <= FEE_RESERVE_SOL:
+                    await update.message.reply_text(f"❌ Insufficient balance to cover gas fee reserve ({balance:.4f} SOL).")
+                    return
 
-            kp = WalletManager.get_keypair(user_id)
-            if not kp:
-                await update.message.reply_text("❌ Error loading wallet keys. Please check /wallet.")
-                return
+                if len(parts) >= 2 and parts[1].lower() != "all":
+                    withdraw_amount = parse_positive_float(parts[1], max_val=balance)
+                    if withdraw_amount is None:
+                        await update.message.reply_text("❌ Invalid withdrawal amount.")
+                        return
+                else:
+                    withdraw_amount = balance - FEE_RESERVE_SOL
 
-            status_msg = await update.message.reply_text(f"⏳ <i>Withdrawing {withdraw_amount:.4f} SOL to {dest_addr[:6]}...{dest_addr[-4:]}...</i>", parse_mode=ParseMode.HTML)
-            success, sig_or_err = await asyncio.to_thread(WalletManager.transfer_sol, kp, dest_addr, withdraw_amount)
+                if withdraw_amount <= 0 or withdraw_amount > (balance - FEE_RESERVE_SOL):
+                    await update.message.reply_text(f"❌ Max withdrawable amount is {balance - FEE_RESERVE_SOL:.4f} SOL.")
+                    return
 
-            if success:
-                await status_msg.edit_text(
-                    f"✅ <b>Withdrawal Successful!</b>\n\n"
-                    f"💸 Sent <code>{withdraw_amount:.4f} SOL</code>\n"
-                    f"📬 To: <code>{dest_addr}</code>\n\n"
-                    f"🔗 <a href='https://solscan.io/tx/{sig_or_err}'>View on Solscan</a>",
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
-            else:
-                await status_msg.edit_text(f"❌ Withdrawal failed: {html.escape(sig_or_err)}")
+                kp = await asyncio.to_thread(WalletManager.get_keypair, user_id)
+                if not kp:
+                    await update.message.reply_text("❌ Error loading wallet keys. Please check /wallet.")
+                    return
+
+                status_msg = await update.message.reply_text(f"⏳ <i>Withdrawing {withdraw_amount:.4f} SOL to {dest_addr[:6]}...{dest_addr[-4:]}...</i>", parse_mode=ParseMode.HTML)
+                success, sig_or_err = await asyncio.to_thread(WalletManager.transfer_sol, kp, dest_addr, withdraw_amount)
+
+                if success:
+                    await status_msg.edit_text(
+                        f"✅ <b>Withdrawal Successful!</b>\n\n"
+                        f"💸 Sent <code>{withdraw_amount:.4f} SOL</code>\n"
+                        f"📬 To: <code>{dest_addr}</code>\n\n"
+                        f"🔗 <a href='https://solscan.io/tx/{sig_or_err}'>View on Solscan</a>",
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    )
+                else:
+                    await status_msg.edit_text(f"❌ Withdrawal failed: {html.escape(sig_or_err)}")
             return
 
         # Alpha Wallet Withdraw
         elif state_type == UserInteractionState.ALPHA_WITHDRAW:
             USER_STATE_MACHINE.clear(user_id)
-            if user_id != ACTIVE_ADMIN_ID:
+            if not ACTIVE_ADMIN_ID or user_id != ACTIVE_ADMIN_ID:
                 return
 
             parts = text.split()
@@ -799,36 +868,41 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text("❌ Invalid Solana address.")
                 return
 
-            alpha_data = await asyncio.to_thread(WalletManager.get_or_create_alpha_wallet)
-            balance = await asyncio.to_thread(WalletManager.get_sol_balance, alpha_data["public_key"])
-            max_sendable = max(0.0, balance - FEE_RESERVE_SOL)
-            if max_sendable <= 0.0001:
-                await update.message.reply_text(f"❌ Insufficient Alpha balance ({balance:.4f} SOL). Need reserve for gas.")
-                return
-
-            withdraw_amount = max_sendable
-            if len(parts) >= 2 and parts[1].lower() != "all":
-                amt_parsed = parse_positive_float(parts[1], max_val=max_sendable)
-                if amt_parsed is not None and amt_parsed <= max_sendable:
-                    withdraw_amount = amt_parsed
-                else:
-                    await update.message.reply_text(f"❌ Requested amount exceeds maximum sendable ({max_sendable:.4f} SOL).")
+            async with UserTradeLock(user_id) as acquired:
+                if not acquired:
+                    await update.message.reply_text("⏳ <b>Transaction in progress:</b> Please wait for your previous transaction to complete.", parse_mode=ParseMode.HTML)
                     return
 
-            kp = WalletManager.get_alpha_keypair()
-            status_msg = await update.message.reply_text(f"⏳ <i>Sending {withdraw_amount:.4f} SOL from Alpha wallet...</i>", parse_mode=ParseMode.HTML)
-            success, sig_or_err = await asyncio.to_thread(WalletManager.transfer_sol, kp, dest_addr, withdraw_amount)
-            if success:
-                await status_msg.edit_text(
-                    f"👑 <b>Alpha Funds Withdrawn!</b>\n\n"
-                    f"💸 Sent <code>{withdraw_amount:.4f} SOL</code>\n"
-                    f"📬 To: <code>{dest_addr}</code>\n\n"
-                    f"🔗 <a href='https://solscan.io/tx/{sig_or_err}'>View on Solscan</a>",
-                    parse_mode=ParseMode.HTML,
-                    disable_web_page_preview=True,
-                )
-            else:
-                await status_msg.edit_text(f"❌ Alpha withdrawal failed: {html.escape(sig_or_err)}")
+                alpha_data = await asyncio.to_thread(WalletManager.get_or_create_alpha_wallet)
+                balance = await asyncio.to_thread(WalletManager.get_sol_balance, alpha_data["public_key"], True)
+                max_sendable = max(0.0, balance - FEE_RESERVE_SOL)
+                if max_sendable <= 0.0001:
+                    await update.message.reply_text(f"❌ Insufficient Alpha balance ({balance:.4f} SOL). Need reserve for gas.")
+                    return
+
+                withdraw_amount = max_sendable
+                if len(parts) >= 2 and parts[1].lower() != "all":
+                    amt_parsed = parse_positive_float(parts[1], max_val=max_sendable)
+                    if amt_parsed is not None and amt_parsed <= max_sendable:
+                        withdraw_amount = amt_parsed
+                    else:
+                        await update.message.reply_text(f"❌ Requested amount exceeds maximum sendable ({max_sendable:.4f} SOL).")
+                        return
+
+                kp = await asyncio.to_thread(WalletManager.get_alpha_keypair)
+                status_msg = await update.message.reply_text(f"⏳ <i>Sending {withdraw_amount:.4f} SOL from Alpha wallet...</i>", parse_mode=ParseMode.HTML)
+                success, sig_or_err = await asyncio.to_thread(WalletManager.transfer_sol, kp, dest_addr, withdraw_amount)
+                if success:
+                    await status_msg.edit_text(
+                        f"👑 <b>Alpha Funds Withdrawn!</b>\n\n"
+                        f"💸 Sent <code>{withdraw_amount:.4f} SOL</code>\n"
+                        f"📬 To: <code>{dest_addr}</code>\n\n"
+                        f"🔗 <a href='https://solscan.io/tx/{sig_or_err}'>View on Solscan</a>",
+                        parse_mode=ParseMode.HTML,
+                        disable_web_page_preview=True,
+                    )
+                else:
+                    await status_msg.edit_text(f"❌ Alpha withdrawal failed: {html.escape(sig_or_err)}")
             return
 
         # Custom SOL to USDT
@@ -917,14 +991,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # Set Copy Slippage
         elif state_type == UserInteractionState.SET_COPY_SLIPPAGE:
             USER_STATE_MACHINE.clear(user_id)
-            pct = parse_positive_float(text, max_val=50.0)
-            if pct is None:
-                await update.message.reply_text("❌ Please enter a valid slippage percentage (e.g. <code>3.5</code>).")
+            pct = parse_positive_float(text, max_val=15.0)
+            if pct is None or pct < 0.1:
+                await update.message.reply_text("❌ Please enter a valid slippage percentage between <code>0.1</code> and <code>15.0</code> (e.g. <code>3.5</code>).", parse_mode=ParseMode.HTML)
                 return
 
-            bps = int(pct * 100)
+            bps = max(10, min(int(round(pct * 100)), 1500))
             SettingsManager.update_user_settings(user_id, {"slippage_bps": bps})
-            await update.message.reply_text(f"✅ <b>Slippage set to {pct:.1f}% ({bps} BPS)!</b>", parse_mode=ParseMode.HTML)
+            await update.message.reply_text(f"✅ <b>Slippage set to {bps / 100:.1f}% ({bps} BPS)!</b>", parse_mode=ParseMode.HTML)
             text_out, markup_out = format_copy_menu(user_id)
             await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
             return
@@ -973,13 +1047,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         try:
             report = await asyncio.to_thread(MarketSniffer.sniff, mint)
-            pubkey, _ = await asyncio.to_thread(WalletManager.get_or_create_wallet, user_id)
-            sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
-            token_bal, _ = await asyncio.to_thread(WalletManager.get_token_balance, pubkey, mint)
+            if is_private:
+                pubkey, _ = await asyncio.to_thread(WalletManager.get_or_create_wallet, user_id)
+                sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
+                token_bal, _ = await asyncio.to_thread(WalletManager.get_token_balance, pubkey, mint)
+            else:
+                sol_bal = 0.0
+                token_bal = 0.0
 
-            msg_text = format_audit_message(report, sol_bal, token_bal)
+            msg_text = format_audit_message(report, sol_bal, token_bal, show_balances=is_private)
             pair_url = (report.get("market") or {}).get("pair_url", f"https://dexscreener.com/solana/{mint}")
-            markup = build_audit_markup(mint, pair_url, has_token_balance=(token_bal > 0))
+            markup = build_audit_markup(mint, pair_url, has_token_balance=(is_private and token_bal > 0))
 
             await status_msg.edit_text(msg_text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
         except Exception as e:
@@ -992,7 +1070,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
-    # Fallback
+    # Fallback (private chat only — never spam group chats or leak wallet info publicly)
+    if not is_private:
+        return
     text_out, markup_out = await format_main_menu(user_id)
     await update.message.reply_text(text_out, parse_mode=ParseMode.HTML, reply_markup=markup_out)
 
@@ -1047,13 +1127,15 @@ async def execute_buy_action(
         else:
             status_msg = await update.message.reply_text(progress_text, parse_mode=ParseMode.HTML)
 
-        keypair = WalletManager.get_keypair(user_id)
+        keypair = await asyncio.to_thread(WalletManager.get_keypair, user_id)
         if not keypair:
             await status_msg.edit_text("❌ Error loading wallet keys. Please check /wallet.")
             return
 
+        u_cfg = SettingsManager.get_user_settings(user_id)
+        user_slippage = int(u_cfg.get("slippage_bps", DEFAULT_SLIPPAGE_BPS))
         success, sig_or_err, quote = await asyncio.to_thread(
-            JupiterSwapEngine.execute_buy, keypair, mint, amount_sol
+            JupiterSwapEngine.execute_buy, keypair, mint, amount_sol, slippage_bps=user_slippage
         )
 
         if success:
@@ -1256,7 +1338,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             pass
         return
 
-    # 2. Navigation
+    # 2. Navigation (private-chat guarded to prevent exposing personal wallet info in groups)
+    is_private_chat = (update.effective_chat is not None and update.effective_chat.type == "private")
+    if data in ("home_menu", "swap_menu", "wallet_menu", "refresh_balance", "positions_menu", "copy_menu", "ai_menu"):
+        if not is_private_chat:
+            await safe_answer(query, "🔒 Please open a direct private chat with the bot to view your wallet and settings.", show_alert=True)
+            return
+
     if data == "home_menu":
         await safe_answer(query)
         text, markup = await format_main_menu(user_id)
@@ -1276,7 +1364,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     if data == "refresh_balance":
         pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
-        balance = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
+        balance = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey, True)
         await safe_answer(query, f"Balance: {balance:.4f} SOL", show_alert=True)
         text, markup = await format_main_menu(user_id)
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
@@ -1341,17 +1429,55 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         await query.message.reply_text("⚡ <b>Set Slippage:</b>\nReply with your slippage tolerance percentage (e.g. <code>3.0</code>):", parse_mode=ParseMode.HTML)
         return
 
-    # 4. AI Trading Callbacks
+    # 4. Standalone AI Trading Callbacks (private chat only)
     if data == "ai_menu":
         await safe_answer(query)
         text, markup = await format_ai_menu(user_id)
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
         return
 
-    if data == "toggle_ai_mode" or data.startswith("set_ai_strat:") or data in ("prompt_set_ai_amount", "prompt_set_ai_tpsl"):
-        await safe_answer(query, "🏛️ AI Autopilot & Deliberation is managed exclusively by Chatters AI Council (/auto).", show_alert=True)
+    if data == "toggle_ai_mode":
+        if not is_private_chat:
+            await safe_answer(query, "🔒 AI Autopilot can only be configured in private chat.", show_alert=True)
+            return
+        s = SettingsManager.get_user_settings(user_id)
+        new_mode = "MANUAL" if s.get("mode") == "AI" else "AI"
+        SettingsManager.update_user_settings(user_id, {"mode": new_mode})
+        await safe_answer(query, f"AI Autopilot {'Activated!' if new_mode == 'AI' else 'Paused.'}", show_alert=True)
         text, markup = await format_ai_menu(user_id)
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        return
+
+    if data.startswith("set_ai_strat:"):
+        if not is_private_chat:
+            await safe_answer(query, "🔒 AI Autopilot can only be configured in private chat.", show_alert=True)
+            return
+        strat = data.split(":", 1)[1].strip().upper()
+        if strat not in ("CONSERVATIVE", "BALANCED", "DEGEN"):
+            await safe_answer(query, "Invalid strategy.", show_alert=True)
+            return
+        SettingsManager.update_user_settings(user_id, {"ai_strategy": strat})
+        await safe_answer(query, f"Strategy set to {strat}!", show_alert=True)
+        text, markup = await format_ai_menu(user_id)
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        return
+
+    if data == "prompt_set_ai_amount":
+        if not is_private_chat:
+            await safe_answer(query, "🔒 AI Autopilot can only be configured in private chat.", show_alert=True)
+            return
+        await safe_answer(query)
+        USER_STATE_MACHINE.transition(user_id, UserInteractionState.SET_AI_AMOUNT)
+        await query.message.reply_text("💸 <b>Set AI Trade Size:</b>\nReply with the SOL amount per automated trade (e.g. <code>0.1</code>):", parse_mode=ParseMode.HTML)
+        return
+
+    if data == "prompt_set_ai_tpsl":
+        if not is_private_chat:
+            await safe_answer(query, "🔒 AI Autopilot can only be configured in private chat.", show_alert=True)
+            return
+        await safe_answer(query)
+        USER_STATE_MACHINE.transition(user_id, UserInteractionState.SET_AI_TPSL)
+        await query.message.reply_text("📈 <b>Set Take Profit &amp; Stop Loss:</b>\nReply with <code>&lt;take_profit_pct&gt; &lt;stop_loss_pct&gt;</code> (e.g. <code>40 15</code>):", parse_mode=ParseMode.HTML)
         return
 
     # 5. Import Wallet Prompt Callback
@@ -1374,6 +1500,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     # 3. Swap SOL -> USDT sub-menu
     if data == "swap_sol_to_usdt_menu":
+        if not is_private_chat:
+            await safe_answer(query, "🔒 Swaps menu is only available in private chat.", show_alert=True)
+            return
+        await safe_answer(query)
         pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
         sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
         text = (
@@ -1400,6 +1530,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     # 4. Swap USDT -> SOL sub-menu
     if data == "swap_usdt_to_sol_menu":
+        if not is_private_chat:
+            await safe_answer(query, "🔒 Swaps menu is only available in private chat.", show_alert=True)
+            return
+        await safe_answer(query)
         pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
         usdt_bal = await asyncio.to_thread(WalletManager.get_usdt_balance, pubkey)
         text = (
@@ -1503,7 +1637,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await safe_answer(query, "⚠️ Security Alert: Private keys can only be revealed in direct private chat with the bot.", show_alert=True)
             return
         await safe_answer(query)
-        b58_key = WalletManager.export_private_key_b58(user_id)
+        b58_key = await asyncio.to_thread(WalletManager.export_private_key_b58, user_id)
+        if not b58_key:
+            await query.edit_message_text("❌ No wallet found. Use /wallet to initialize one.", parse_mode=ParseMode.HTML)
+            return
         reveal_text = (
             "🔑 <b>Your Phantom / Solflare Import Key:</b>\n\n"
             f"<code>{b58_key}</code> <i>(tap to copy)</i>\n\n"
@@ -1516,7 +1653,7 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         )
         markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔒 Hide / Back to Wallet", callback_data="wallet_menu")]])
         sent_msg = await query.edit_message_text(reveal_text, parse_mode=ParseMode.HTML, reply_markup=markup)
-        asyncio.create_task(auto_hide_message(sent_msg, 60))
+        _track_task(auto_hide_message(sent_msg, 60))
         return
 
     # 6. Withdraw Prompt
@@ -1539,6 +1676,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
 
     # 7. Reset Wallet
     if data == "reset_wallet_prompt":
+        if update.effective_chat.type != "private":
+            await safe_answer(query, "⚠️ Wallet reset can only be performed in direct private chat.", show_alert=True)
+            return
+        await safe_answer(query)
         reset_text = (
             "⚠️ <b>RESET WALLET:</b>\n"
             "Generating a new wallet will overwrite your current active key.\n"
@@ -1554,7 +1695,10 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     if data == "do_reset_wallet":
-        new_pub = WalletManager.reset_wallet(user_id)
+        if update.effective_chat.type != "private":
+            await safe_answer(query, "⚠️ Wallet reset can only be performed in direct private chat.", show_alert=True)
+            return
+        new_pub = await asyncio.to_thread(WalletManager.reset_wallet, user_id)
         await safe_answer(query, "New wallet generated!", show_alert=True)
         await wallet_command(update, context)
         return
@@ -1567,12 +1711,16 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             await query.message.reply_text("❌ Invalid token address.", parse_mode=ParseMode.HTML)
             return
         report = await asyncio.to_thread(MarketSniffer.sniff, mint)
-        pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
-        sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
-        token_bal, _ = await asyncio.to_thread(WalletManager.get_token_balance, pubkey, mint)
+        if is_private_chat:
+            pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
+            sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
+            token_bal, _ = await asyncio.to_thread(WalletManager.get_token_balance, pubkey, mint)
+        else:
+            sol_bal = 0.0
+            token_bal = 0.0
 
-        msg_text = format_audit_message(report, sol_bal, token_bal)
-        markup = build_audit_markup(mint, report["market"]["pair_url"], has_token_balance=(token_bal > 0))
+        msg_text = format_audit_message(report, sol_bal, token_bal, show_balances=is_private_chat)
+        markup = build_audit_markup(mint, report["market"]["pair_url"], has_token_balance=(is_private_chat and token_bal > 0))
         await query.edit_message_text(msg_text, parse_mode=ParseMode.HTML, reply_markup=markup, disable_web_page_preview=True)
         return
 
@@ -1652,12 +1800,14 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
                 parse_mode=ParseMode.HTML
             )
 
-            keypair = WalletManager.get_keypair(user_id)
+            keypair = await asyncio.to_thread(WalletManager.get_keypair, user_id)
             if not keypair:
                 await status_msg.edit_text("❌ Error loading wallet keys. Please check /wallet.")
                 return
+            u_cfg = SettingsManager.get_user_settings(user_id)
+            user_slippage = int(u_cfg.get("slippage_bps", DEFAULT_SLIPPAGE_BPS))
             success, sig_or_err, quote = await asyncio.to_thread(
-                JupiterSwapEngine.execute_sell, keypair, mint, percentage=pct
+                JupiterSwapEngine.execute_sell, keypair, mint, percentage=pct, slippage_bps=user_slippage
             )
 
             if success:
@@ -1710,10 +1860,13 @@ async def handle_callback_query(update: Update, context: ContextTypes.DEFAULT_TY
             )
             markup = InlineKeyboardMarkup([[InlineKeyboardButton("Back to Alpha", callback_data="alpha_refresh")]])
             sent_msg = await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
-            asyncio.create_task(auto_hide_message(sent_msg, 60))
+            _track_task(auto_hide_message(sent_msg, 60))
             return
 
         if data == "alpha_withdraw_prompt":
+            if update.effective_chat.type != "private":
+                await safe_answer(query, "⚠️ Admin actions are only available in direct private chat with the bot.", show_alert=True)
+                return
             await safe_answer(query)
             USER_STATE_MACHINE.transition(user_id, UserInteractionState.ALPHA_WITHDRAW)
             await query.message.reply_text(
@@ -1733,6 +1886,7 @@ async def background_trader_worker(application: Application):
     """
     logger.info("🚀 Background Copy Trading & AI Autopilot worker loop started.")
     initialized_targets = set()
+    ai_last_scan: Dict[int, float] = {}
 
     while application.running:
         try:
@@ -1752,9 +1906,8 @@ async def background_trader_worker(application: Application):
                 # If target was never initialized, record current head signature without trading
                 if target not in initialized_targets and not last_sig:
                     try:
-                        recent = await asyncio.to_thread(CopyTradingEngine.get_recent_swaps, target)
-                        if recent:
-                            latest_sig = recent[-1][0]
+                        latest_sig = await asyncio.to_thread(CopyTradingEngine.get_latest_signature, target)
+                        if latest_sig:
                             SettingsManager.update_user_settings(user_id, {"last_seen_sig": latest_sig})
                         initialized_targets.add(target)
                     except Exception as e:
@@ -1765,7 +1918,12 @@ async def background_trader_worker(application: Application):
 
                 # Fetch any new swaps since last_seen_sig
                 try:
-                    new_swaps = await asyncio.to_thread(CopyTradingEngine.get_recent_swaps, target, last_seen_sig=last_sig)
+                    new_swaps = await asyncio.to_thread(
+                        CopyTradingEngine.get_recent_swaps,
+                        target,
+                        last_seen_sig=last_sig,
+                        user_id=user_id,
+                    )
                 except Exception as e:
                     logger.warning(f"Error querying swaps for target {target}: {e}")
                     new_swaps = []
@@ -1819,8 +1977,102 @@ async def background_trader_worker(application: Application):
                                 except Exception:
                                     pass
 
-            # Note: AI Autopilot & Breakout Scanning is exclusively handled by Chatters AI Council
-            # (Multi-Agent Deliberation, 2h Incubator Seasoning, and Smart Runner Exits via Webhook).
+            # --- 2. STANDALONE AI AUTOPILOT MONITOR ---
+            active_ai = SettingsManager.get_active_ai_traders()
+            now_ts = time.time()
+            for user_id, settings in active_ai:
+                if not application.running:
+                    break
+                # Throttle AI scan cycles to once every 30s per user to respect public API rate limits
+                last_ai_ts = ai_last_scan.get(user_id, 0.0)
+                if (now_ts - last_ai_ts) < 30.0:
+                    continue
+                ai_last_scan[user_id] = now_ts
+
+                # 2a. Check open positions for TP/SL exits
+                entry_prices = settings.get("entry_prices") or {}
+                if entry_prices:
+                    tp_pct = float(settings.get("ai_take_profit_pct", 30.0))
+                    sl_pct = float(settings.get("ai_stop_loss_pct", 15.0))
+                    async with UserTradeLock(user_id) as acquired:
+                        if acquired:
+                            exits = await asyncio.to_thread(
+                                AITradingEngine.check_position_exits,
+                                user_id,
+                                entry_prices,
+                                tp_pct,
+                                sl_pct,
+                            )
+                            for ex in exits:
+                                if ex.get("success"):
+                                    e_prices = dict(SettingsManager.get_user_settings(user_id).get("entry_prices", {}))
+                                    e_prices.pop(ex.get("mint"), None)
+                                    SettingsManager.update_user_settings(user_id, {"entry_prices": e_prices})
+                                    try:
+                                        await application.bot.send_message(
+                                            chat_id=user_id,
+                                            text=(
+                                                f"🤖 <b>AI AUTOPILOT {html.escape(str(ex.get('action', 'EXIT')))}!</b>\n\n"
+                                                f"🪙 <b>Token:</b> ${html.escape(str(ex.get('symbol', 'TOKEN')))} (<code>{ex.get('mint')}</code>)\n"
+                                                f"🔗 <a href='https://solscan.io/tx/{ex.get('sig', '')}'>View on Solscan</a>"
+                                            ),
+                                            parse_mode=ParseMode.HTML,
+                                            disable_web_page_preview=True,
+                                        )
+                                    except Exception:
+                                        pass
+
+                # 2b. Scan for a new candidate if user has sufficient SOL balance
+                pubkey = await asyncio.to_thread(WalletManager.get_public_key, user_id)
+                if not pubkey:
+                    continue
+                trade_amt = float(settings.get("ai_trade_amount_sol", 0.1))
+                sol_bal = await asyncio.to_thread(WalletManager.get_sol_balance, pubkey)
+                if sol_bal < (trade_amt + FEE_RESERVE_SOL):
+                    continue
+
+                positions = await asyncio.to_thread(WalletManager.get_all_positions, pubkey)
+                held_mints = [p["mint"] for p in positions if p.get("ui_amount", 0.0) > 0.0001]
+                strategy = settings.get("ai_strategy", "BALANCED")
+                candidate = await asyncio.to_thread(
+                    AITradingEngine.scan_and_select_trade_candidate,
+                    strategy=strategy,
+                    user_positions=held_mints,
+                )
+                if candidate:
+                    cand_mint = candidate["mint"]
+                    async with UserTradeLock(user_id) as acquired:
+                        if not acquired:
+                            continue
+                        kp = await asyncio.to_thread(WalletManager.get_keypair, user_id)
+                        if not kp:
+                            continue
+                        user_slip = int(settings.get("slippage_bps", DEFAULT_SLIPPAGE_BPS))
+                        ok_buy, sig_or_err, _ = await asyncio.to_thread(
+                            JupiterSwapEngine.execute_buy, kp, cand_mint, trade_amt, slippage_bps=user_slip
+                        )
+                        if ok_buy:
+                            price_usd = float((candidate.get("market") or {}).get("price_usd") or 0.0)
+                            if price_usd > 0:
+                                e_prices = dict(SettingsManager.get_user_settings(user_id).get("entry_prices", {}))
+                                e_prices[cand_mint] = price_usd
+                                SettingsManager.update_user_settings(user_id, {"entry_prices": e_prices})
+                            try:
+                                sym = html.escape(str((candidate.get("market") or {}).get("symbol", "TOKEN")))
+                                await application.bot.send_message(
+                                    chat_id=user_id,
+                                    text=(
+                                        f"🤖 <b>AI AUTOPILOT BUY EXECUTED!</b>\n\n"
+                                        f"🪙 <b>Token:</b> ${sym} (<code>{cand_mint}</code>)\n"
+                                        f"💸 <b>Spent:</b> <code>{trade_amt:.4f} SOL</code>\n"
+                                        f"💬 <b>Reason:</b> <i>{html.escape(str(candidate.get('reason', '')))}</i>\n"
+                                        f"🔗 <a href='https://solscan.io/tx/{sig_or_err}'>View on Solscan</a>"
+                                    ),
+                                    parse_mode=ParseMode.HTML,
+                                    disable_web_page_preview=True,
+                                )
+                            except Exception:
+                                pass
 
         except asyncio.CancelledError:
             break
@@ -1884,8 +2136,8 @@ async def post_shutdown(application: Application):
 def main():
     if not BOT_TOKEN:
         print("\n" + "=" * 60)
-        print("❌ ERROR: TELEGRAM_BOT_TOKEN is not configured for Market Sniffer!")
-        print("Please edit ./.env and set:")
+        print("❌ ERROR: BOT_TOKEN is not configured for Market Sniffer!")
+        print(f"Please edit {BASE_DIR / '.env'} and set:")
         print("BOT_TOKEN=your_telegram_bot_token_here")
         print("=" * 60 + "\n")
         sys.exit(1)

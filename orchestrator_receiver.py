@@ -125,16 +125,12 @@ class SignalParser:
         if ca == getattr(config, "SOL_MINT", "So11111111111111111111111111111111111111112"):
             return None, "Target mint cannot be native SOL (So11111111111111111111111111111111111111112)."
 
-        # Map amount
-        raw_amt = (
-            data.get("amount")
-            or data.get("amount_sol")
-            or data.get("sol_amount")
-            or data.get("sol")
-            or data.get("pct")
-            or data.get("percent")
-            or data.get("percentage")
-        )
+        # Map amount (explicit None check so 0 is properly rejected rather than skipped)
+        raw_amt = None
+        for amt_key in ("amount", "amount_sol", "sol_amount", "sol", "pct", "percent", "percentage"):
+            if data.get(amt_key) is not None:
+                raw_amt = data.get(amt_key)
+                break
         try:
             amt = float(raw_amt)
             if math.isnan(amt) or math.isinf(amt) or amt <= 0.0:
@@ -155,22 +151,30 @@ class SignalParser:
                 return None, "Sell percentage must be greater than 0%."
 
         # Map slippage
-        raw_slip = data.get("slippage_bps") or data.get("slippage")
+        raw_slip = data["slippage_bps"] if data.get("slippage_bps") is not None else data.get("slippage")
         default_slippage = getattr(config, "DEFAULT_SLIPPAGE_BPS", 300)
         slippage_bps = default_slippage
         if raw_slip is not None:
             try:
                 slip_val = float(raw_slip)
-                # If entered as percent e.g. 3.0 -> 300 bps
-                if slip_val < 15.0 and isinstance(raw_slip, float):
+                if not math.isfinite(slip_val):
+                    raise ValueError()
+                # If entered as percent e.g. 3.0 or "3.0" -> 300 bps
+                is_float_repr = isinstance(raw_slip, float) or (isinstance(raw_slip, str) and "." in raw_slip)
+                if slip_val < 15.0 and is_float_repr:
                     slip_val = slip_val * 100.0
-                slippage_bps = max(10, min(int(slip_val), 1500))
+                slippage_bps = max(10, min(int(round(slip_val)), 1500))
             except Exception:
                 slippage_bps = default_slippage
 
         symbol = str(data.get("symbol") or data.get("ticker") or "").strip().upper()
         reason = str(data.get("reason") or data.get("consensus") or data.get("rationale") or "").strip()
         secret = str(data.get("secret") or data.get("api_key") or "").strip()
+
+        # Sanitize secret fields before storing raw_payload
+        sanitized_payload = {
+            k: v for k, v in data.items() if str(k).lower() not in ("secret", "api_key")
+        }
 
         sig = TradeSignal(
             action=raw_action,
@@ -181,7 +185,7 @@ class SignalParser:
             reason=reason,
             secret=secret,
             sender_desc=sender_desc,
-            raw_payload=data,
+            raw_payload=sanitized_payload,
         )
         return sig, None
 
@@ -225,6 +229,10 @@ class SignalParser:
             return None, "Not an orchestrator signal command."
 
         params_str = line[len(matched_prefix) :].strip()
+        # Strip Telegram @BotUsername suffix from slash commands (e.g. /signal@MyBot BUY ...)
+        if matched_prefix.startswith("/") and params_str.startswith("@"):
+            split_at = params_str.split(None, 1)
+            params_str = split_at[1].strip() if len(split_at) > 1 else ""
         # If parameters start with JSON, recurse
         if params_str.startswith("{"):
             json_data = cls._extract_json_dict(params_str)
@@ -376,11 +384,11 @@ class SignalExecutor:
                     time.time() - start_time,
                 )
 
-            keypair = WalletManager.get_keypair(exec_user_id)
+            keypair = await asyncio.to_thread(WalletManager.get_keypair, exec_user_id)
             if not keypair:
                 # Attempt to generate or load
                 await asyncio.to_thread(WalletManager.get_or_create_wallet, exec_user_id)
-                keypair = WalletManager.get_keypair(exec_user_id)
+                keypair = await asyncio.to_thread(WalletManager.get_keypair, exec_user_id)
                 if not keypair:
                     return False, "Could not load Solana keypair for execution wallet.", None, time.time() - start_time
 
@@ -572,6 +580,13 @@ async def orchestrator_command_handler(update: Update, context: ContextTypes.DEF
     # Pre-parse payload to extract any supplied secret
     signal, parse_err = SignalParser.parse(text, sender_desc=f"User {user_id} in Chat {chat_id}")
     secret = signal.secret if signal else ""
+
+    # Privacy: if a shared secret was included in a group chat message, try to delete the message
+    if secret and update.effective_chat and update.effective_chat.type != "private":
+        try:
+            await update.message.delete()
+        except Exception:
+            logger.warning("Could not delete group command message containing orchestrator secret.")
 
     # Authorization Check
     is_auth, auth_reason = SecurityValidator.is_authorized(user_id, chat_id, payload_secret=secret)
@@ -795,7 +810,7 @@ class OrchestratorHttpServer:
         admin_id = getattr(config, "ADMIN_USER_ID", 0)
         exec_id = getattr(config, "ORCHESTRATOR_EXECUTION_USER_ID", 0)
         exec_user = exec_id or admin_id
-        pubkey = WalletManager.get_public_key(exec_user)
+        pubkey = await asyncio.to_thread(WalletManager.get_public_key, exec_user)
         now = time.time()
         if (now - self._cached_bal_time) < 10.0:
             sol_bal = self._cached_bal

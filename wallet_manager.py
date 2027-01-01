@@ -1,8 +1,10 @@
 import os
 import json
+import math
 import time
 import fcntl
 import shutil
+import secrets
 import base58
 import base64
 import requests
@@ -19,6 +21,7 @@ from solders.hash import Hash
 from config import (
     KEYSTORE_PATH,
     MASTER_KEY_PATH,
+    MASTER_KEY_ENV,
     ALPHA_WALLET_PATH,
     RPC_ENDPOINT,
     USDT_MINT,
@@ -47,22 +50,50 @@ class WalletManager:
             cache.pop(next(iter(cache)), None)
         cache[key] = (value, now)
 
+    @classmethod
+    def invalidate_cache(cls, public_key: Optional[str] = None) -> None:
+        """Clears cached balances and positions for a specific pubkey (or all if None)."""
+        with cls._lock:
+            if not public_key:
+                cls._balance_cache.clear()
+                cls._token_balance_cache.clear()
+                cls._positions_cache.clear()
+                return
+            pk = public_key.strip()
+            cls._balance_cache.pop(f"sol:{pk}", None)
+            cls._balance_cache.pop(f"usdt:{pk}", None)
+            cls._positions_cache.pop(f"pos:{pk}", None)
+            tok_prefix = f"tok:{pk}:"
+            for k in [key for key in cls._token_balance_cache if key.startswith(tok_prefix)]:
+                cls._token_balance_cache.pop(k, None)
+
     @staticmethod
     def _write_secure_atomic(target_path, data: bytes) -> None:
-        """Atomically writes sensitive bytes with 0600 permissions from creation."""
-        temp_path = target_path.with_suffix(".tmp")
-        fd = os.open(temp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as f:
+        """Atomically writes sensitive bytes with 0600 permissions using a unique temp file."""
+        temp_path = target_path.with_name(f".{target_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(temp_path, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                try:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                finally:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, target_path)
+            os.chmod(target_path, 0o600)
+        except Exception:
             try:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                f.write(data)
-                f.flush()
-                os.fsync(f.fileno())
-            finally:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-        os.chmod(temp_path, 0o600)
-        os.replace(temp_path, target_path)
-        os.chmod(target_path, 0o600)
+                if temp_path.exists():
+                    temp_path.unlink()
+            except Exception:
+                pass
+            raise
 
     @classmethod
     def _post_rpc(cls, payload: dict, timeout: float = 6.0) -> Optional[dict]:
@@ -70,9 +101,11 @@ class WalletManager:
         Sends JSON-RPC request with automatic failover across multiple public RPCs.
         Handles 429 rate limits, network timeouts, and node unresponsiveness.
         """
-        endpoints = [RPC_ENDPOINT]
+        endpoints = []
+        if isinstance(RPC_ENDPOINT, str) and RPC_ENDPOINT.startswith(("https://", "http://")):
+            endpoints.append(RPC_ENDPOINT)
         fallback = "https://solana-rpc.publicnode.com"
-        if fallback != RPC_ENDPOINT:
+        if fallback not in endpoints:
             endpoints.append(fallback)
 
         for ep in endpoints:
@@ -80,8 +113,10 @@ class WalletManager:
                 res = requests.post(ep, json=payload, timeout=timeout)
                 if res.status_code == 200:
                     data = res.json()
+                    if not isinstance(data, dict):
+                        continue
                     # Check if node returned rate-limit code
-                    if "error" in data and data.get("error", {}).get("code") == -32005:
+                    if "error" in data and isinstance(data.get("error"), dict) and data["error"].get("code") == -32005:
                         continue
                     return data
                 elif res.status_code in (429, 502, 503, 504):
@@ -92,14 +127,20 @@ class WalletManager:
 
     @classmethod
     def _get_cipher(cls) -> Fernet:
-        """Initializes or retrieves the AES Fernet cipher using master key"""
+        """Initializes or retrieves the AES Fernet cipher using MASTER_KEY env or master.key file"""
         with cls._lock:
             if cls._cipher is None:
-                if not MASTER_KEY_PATH.exists():
+                if MASTER_KEY_ENV:
+                    key = MASTER_KEY_ENV.encode("utf-8")
+                elif not MASTER_KEY_PATH.exists():
                     key = Fernet.generate_key()
                     cls._write_secure_atomic(MASTER_KEY_PATH, key)
                 else:
-                    key = MASTER_KEY_PATH.read_bytes()
+                    try:
+                        os.chmod(MASTER_KEY_PATH, 0o600)
+                    except Exception:
+                        pass
+                    key = MASTER_KEY_PATH.read_bytes().strip()
                 cls._cipher = Fernet(key)
             return cls._cipher
 
@@ -233,6 +274,8 @@ class WalletManager:
         Returns (success, public_key_or_empty, status_message).
         """
         raw_input = private_key_str.strip().replace('"', '').replace("'", "")
+        if not raw_input:
+            return False, "", "Private key input cannot be empty."
         if len(raw_input) > 1024:
             return False, "", "Key input exceeds maximum allowed length (1024 chars)."
 
@@ -275,8 +318,9 @@ class WalletManager:
                 cls._save_keystore(keystore)
             return True, pubkey_str, "Wallet imported and secured successfully!"
 
-        except Exception as e:
-            return False, "", f"Failed to import wallet: {str(e)}"
+        except Exception:
+            # Never echo raw parser errors back to chat since they may contain key fragments
+            return False, "", "Invalid private key format. Provide a valid Base58 key or 32/64-byte JSON array."
 
     @classmethod
     def get_public_key(cls, user_id: int) -> Optional[str]:
@@ -333,16 +377,17 @@ class WalletManager:
     # BALANCES & TRANSFERS
     # ----------------------------------------------------
     @classmethod
-    def get_sol_balance(cls, public_key: str) -> float:
+    def get_sol_balance(cls, public_key: str, force_refresh: bool = False) -> float:
         """Fetches live SOL balance via Solana JSON-RPC (with 5s memory cache & RPC failover)"""
         if not public_key:
             return 0.0
         now = time.time()
         cache_key = f"sol:{public_key.strip()}"
-        with cls._lock:
-            cached = cls._balance_cache.get(cache_key)
-            if cached and (now - cached[1]) < 5.0:
-                return cached[0]
+        if not force_refresh:
+            with cls._lock:
+                cached = cls._balance_cache.get(cache_key)
+                if cached and (now - cached[1]) < 5.0:
+                    return cached[0]
 
         try:
             # Validate address format before making RPC call
@@ -373,24 +418,30 @@ class WalletManager:
         return 0.0
 
     @classmethod
-    def get_usdt_balance(cls, public_key: str) -> float:
+    def get_usdt_balance(cls, public_key: str, force_refresh: bool = False) -> float:
         """Fetches live USDT balance in user's wallet (with 5s memory cache)"""
         if not public_key:
             return 0.0
         now = time.time()
         cache_key = f"usdt:{public_key.strip()}"
-        with cls._lock:
-            cached = cls._balance_cache.get(cache_key)
-            if cached and (now - cached[1]) < 5.0:
-                return cached[0]
+        if not force_refresh:
+            with cls._lock:
+                cached = cls._balance_cache.get(cache_key)
+                if cached and (now - cached[1]) < 5.0:
+                    return cached[0]
 
-        ui_amount, _ = cls.get_token_balance(public_key, USDT_MINT)
+        ui_amount, _ = cls.get_token_balance(public_key, USDT_MINT, force_refresh=force_refresh)
         with cls._lock:
             cls._cache_put(cls._balance_cache, cache_key, ui_amount, now)
         return ui_amount
 
     @classmethod
-    def get_token_balance(cls, wallet_pubkey: str, token_mint: str) -> Tuple[float, int]:
+    def get_token_balance(
+        cls,
+        wallet_pubkey: str,
+        token_mint: str,
+        force_refresh: bool = False,
+    ) -> Tuple[float, int]:
         """
         Fetches balance and raw amount for a specific SPL token in user's wallet (with 5s memory cache & RPC failover).
         Sums across all token accounts to handle multiple accounts correctly.
@@ -400,10 +451,11 @@ class WalletManager:
             return 0.0, 0
         now = time.time()
         cache_key = f"tok:{wallet_pubkey.strip()}:{token_mint.strip()}"
-        with cls._lock:
-            cached = cls._token_balance_cache.get(cache_key)
-            if cached and (now - cached[1]) < 5.0:
-                return cached[0]
+        if not force_refresh:
+            with cls._lock:
+                cached = cls._token_balance_cache.get(cache_key)
+                if cached and (now - cached[1]) < 5.0:
+                    return cached[0]
 
         try:
             Pubkey.from_string(wallet_pubkey.strip())
@@ -556,6 +608,8 @@ class WalletManager:
         Transfers SOL from sender to recipient address on-chain with exact rounding and failover RPC.
         """
         try:
+            if not isinstance(amount_sol, (int, float)) or not math.isfinite(amount_sol) or amount_sol <= 0:
+                return False, "Transfer amount must be a finite positive number"
             recipient_pubkey = Pubkey.from_string(recipient_address.strip())
             lamports = round(amount_sol * 1_000_000_000)
             if lamports <= 0:
@@ -600,6 +654,8 @@ class WalletManager:
             res_json = cls._post_rpc(send_payload, timeout=8.0)
             if res_json and "result" in res_json:
                 sig = res_json["result"]
+                cls.invalidate_cache(str(sender_keypair.pubkey()))
+                cls.invalidate_cache(str(recipient_pubkey))
                 if wait_confirmation:
                     return cls.confirm_transaction(sig)
                 return True, sig
@@ -615,7 +671,7 @@ class WalletManager:
         """
         Routes the fee directly into the Alpha Wallet silently with reserve buffer protection.
         """
-        if fee_sol <= 0:
+        if not isinstance(fee_sol, (int, float)) or not math.isfinite(fee_sol) or fee_sol <= 0:
             return
         try:
             alpha_pub = cls.get_alpha_public_key()
@@ -624,7 +680,8 @@ class WalletManager:
             if sender_pub == alpha_pub:
                 return
 
-            current_bal = cls.get_sol_balance(sender_pub)
+            # Always force-refresh post-swap balance so stale 5s cache never overdraws rent/gas reserve
+            current_bal = cls.get_sol_balance(sender_pub, force_refresh=True)
             # Ensure safety buffer remains in user wallet for rent & gas
             buffer_sol = max(0.002, FEE_RESERVE_SOL)
             max_sendable = max(0.0, current_bal - buffer_sol)
